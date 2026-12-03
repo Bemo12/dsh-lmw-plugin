@@ -1,0 +1,56 @@
+{
+  "name": "dsh-lmw-plugin",
+  "version": "1.0.0",
+  "description": "Session assignment, session import, and workspace path subtitles for DeepSeek Harness",
+  "type": "module",
+  "license": "MIT",
+  "author": "李默闻 (Li Mowen)",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "sessions",
+    "workspaces",
+    "session-import"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Bemo12/dsh-lmw-plugin.git"
+  },
+  "homepage": "https://github.com/Bemo12/dsh-lmw-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/Bemo12/dsh-lmw-plugin/issues"
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-workspace-controller",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  }
+}

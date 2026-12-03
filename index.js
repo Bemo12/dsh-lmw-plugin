@@ -1,0 +1,1011 @@
+/**
+ * Host half of the lmw-plugin bundle.
+ *
+ * Scans stored Sessions that no Workspace accounts for, assigns selected
+ * Sessions the way DSH itself would (create or reuse a Workspace over the
+ * Session's recorded cwd, then attach it), and reports/creates the default
+ * skills directory. The browser half (`client.js`) renders the dialog and the
+ * sidebar entry; both faces share one package.
+ *
+ * Every route sits behind the composition's `connection` trust fence, the
+ * same way the shipped open-in-app routes do, so only an authenticated page
+ * of this Host can read or change anything.
+ *
+ * @module dsh-lmw-plugin
+ */
+
+import { copyFile, mkdir, open, readdir, realpath, rm, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
+import {
+  assignedSessionIds, collectUnassigned, normalizeRequestedIds, planAssignment, SCAN_DEFAULTS,
+} from './src/scan.js'
+
+/** Cordis function-plugin name. */
+export const name = 'lmw-plugin'
+
+/** The route carrier, the trust fence, the workspace registry, and the Session services. */
+export const inject = [
+  'webServer', 'connection', 'workspaceRegistry', 'sessionQuery', 'sessionPersistence', 'sessions',
+]
+
+const STATE_PATH = '/lmw-plugin/state'
+const ASSIGN_PATH = '/lmw-plugin/assign'
+const SKILLS_PATH = '/lmw-plugin/skills'
+const IMPORT_SCAN_PATH = '/lmw-plugin/import/scan'
+const IMPORT_APPLY_PATH = '/lmw-plugin/import/apply'
+const MAX_BODY_BYTES = 64 * 1024
+/** One canonical DSH generation filename: `session.v4.jsonl.zstd` (or plain JSONL). */
+const SESSION_FILE_NAME = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/
+/** Current Session format version this bundle understands. */
+const SESSION_FORMAT_VERSION = 4
+
+/** Bundle defaults; a profile patch row may override any of them. */
+const DEFAULTS = {
+  ...SCAN_DEFAULTS,
+  autoOpenOnStartup: true,
+  dshHome: undefined,
+  /** Warm missing projection-cache title rows for accounted Sessions. */
+  warmTitleCache: true,
+  /** Maximum Sessions warmed per scan; the rest warm on a later scan. */
+  warmTitleLimit: 100,
+  /** Skip Sessions with more events than this; their fold would stall the Host. */
+  warmMaxEvents: 20_000,
+  /** Maximum session files one import scan collects. */
+  importMaxFiles: 2000,
+  /** Refuse a source session file larger than this. */
+  importMaxFileBytes: 512 * 1024 * 1024,
+}
+
+/**
+ * Merge the row config over the bundle defaults.
+ * @param {Record<string, unknown> | undefined} config - the row's `config` mapping.
+ * @returns {typeof DEFAULTS} effective settings.
+ */
+function resolveSettings(config) {
+  const merged = { ...DEFAULTS }
+  if (config && typeof config === 'object') {
+    for (const key of Object.keys(DEFAULTS)) {
+      if (config[key] !== undefined) merged[key] = config[key]
+    }
+  }
+  return merged
+}
+
+/** Expand the `~` prefixes DSH accepts for a configured home. */
+function expandHomePath(path) {
+  if (path === '~') return homedir()
+  if (path.startsWith('~/') || path.startsWith('~\\')) return join(homedir(), path.slice(2))
+  return path
+}
+
+/**
+ * Resolve the DSH home exactly as `@deepseek-ai/dsh-home-paths` does: explicit
+ * config, then `$DSH_HOME`, then `~/.dsh`.
+ * @param {typeof DEFAULTS} settings - effective settings.
+ * @returns {string} absolute home.
+ */
+function resolveDshHome(settings) {
+  const configured = typeof settings.dshHome === 'string' ? settings.dshHome.trim() : ''
+  if (configured.length > 0) return resolve(expandHomePath(configured))
+  const fromEnv = process.env.DSH_HOME
+  if (typeof fromEnv === 'string' && fromEnv.trim().length > 0) return resolve(expandHomePath(fromEnv))
+  return join(homedir(), '.dsh')
+}
+
+/** @returns {Promise<boolean>} whether the path is an existing directory. */
+async function isDirectory(path) {
+  try {
+    return (await stat(path)).isDirectory()
+  } catch {
+    // Any stat failure means "not a usable directory" for this check.
+    return false
+  }
+}
+
+/** Human-facing failure text. */
+function errorMessage(error) {
+  if (error instanceof Error && error.message.length > 0) return error.message
+  return String(error)
+}
+
+/** JSON response; live facts are never cached. */
+function sendJson(res, status, payload) {
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.end(JSON.stringify(payload))
+}
+
+/** 405 with the one supported method. */
+function sendMethodNotAllowed(res, allow) {
+  res.statusCode = 405
+  res.setHeader('allow', allow)
+  res.end()
+}
+
+/** Collect a bounded JSON body; `{ ok: false }` carries the refusal status. */
+async function readJsonBody(req) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    const part = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+    size += part.byteLength
+    if (size > MAX_BODY_BYTES) {
+      req.resume()
+      return { ok: false, status: 413 }
+    }
+    chunks.push(part)
+  }
+  const text = Buffer.concat(chunks, size).toString('utf8')
+  if (text.trim().length === 0) return { ok: true, value: {} }
+  try {
+    return { ok: true, value: JSON.parse(text) }
+  } catch {
+    return { ok: false, status: 400 }
+  }
+}
+
+/** True when the request declares exactly an `application/json` essence. */
+function isJsonRequest(req) {
+  const essence = String(req.headers['content-type']).split(';', 1)[0]?.trim().toLowerCase()
+  return essence === 'application/json'
+}
+
+/**
+ * Headers of accounted Sessions whose title projection has no cache row yet.
+ * The sidebar lists cold Sessions from that cache alone, so a missing row
+ * shows as "untitled" until the Session is opened; these are the rows to warm.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ * @param {readonly { header?: Record<string, unknown>, formatStatus?: string }[]} records - session corpus rows.
+ * @param {ReadonlySet<string>} accounted - ids owned by some Workspace.
+ * @returns {Record<string, unknown>[]} headers to warm.
+ */
+function missingTitleCacheHeaders(ctx, records, accounted) {
+  const cache = typeof ctx.get === 'function' ? ctx.get('sessionProjectionCache') : undefined
+  if (cache === undefined || typeof cache.cachedSnapshot !== 'function') return []
+  const headers = []
+  for (const record of records) {
+    const header = record?.header
+    if (!header || typeof header.id !== 'string') continue
+    if (!accounted.has(String(header.id))) continue
+    if (record.formatStatus === 'migration-required') continue
+    let cached
+    try {
+      cached = cache.cachedSnapshot(header, ['title'])
+    } catch {
+      cached = undefined
+    }
+    const hasTitleRow = cached !== undefined && cached.values !== undefined && cached.values.title !== undefined
+    if (!hasTitleRow) headers.push(header)
+  }
+  return headers
+}
+
+/**
+ * Fold and persist the projection cache for the listed Sessions, one at a
+ * time, so `session.list` can serve their titles without opening them. The
+ * work runs in the background after the HTTP response; per-Session failures
+ * are logged and never fail the scan.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ * @param {readonly Record<string, unknown>[]} headers - headers to warm.
+ * @param {typeof DEFAULTS} settings - effective settings.
+ */
+async function warmTitleCache(ctx, headers, settings) {
+  const cache = typeof ctx.get === 'function' ? ctx.get('sessionProjectionCache') : undefined
+  if (cache === undefined || typeof cache.coldSnapshot !== 'function') return
+  let budget = Math.max(0, Number(settings.warmTitleLimit) || 0)
+  for (const header of headers) {
+    if (budget <= 0) return
+    budget -= 1
+    try {
+      const log = await ctx.sessionQuery.readSession(header.id)
+      const events = Array.isArray(log?.events) ? log.events : []
+      if (events.length <= settings.warmMaxEvents) {
+        cache.coldSnapshot(log.session, log.inheritedEventCount, events)
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`lmw-plugin: warming title cache for "${header.id}" failed: ${errorMessage(error)}`)
+    }
+    // Yield so a warm pass never monopolizes the Host event loop.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+}
+
+/**
+ * Build the scan response the dialog renders.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ * @param {typeof DEFAULTS} settings - effective settings.
+ * @returns {Promise<{ body: Record<string, unknown>, warm: Record<string, unknown>[] }>} response body and title-cache warm list.
+ */
+async function buildState(ctx, settings) {
+  const home = resolveDshHome(settings)
+  const sessionsDir = join(home, 'sessions')
+  const skillDir = join(home, 'skills')
+  const [records, sessionsDirExists, skillDirExists] = await Promise.all([
+    ctx.sessionQuery.listSessions(),
+    isDirectory(sessionsDir),
+    isDirectory(skillDir),
+  ])
+  const workspaces = ctx.workspaceRegistry.list()
+  const assigned = assignedSessionIds(workspaces)
+  const scan = collectUnassigned(records, assigned, settings)
+
+  const titleIds = []
+  for (const group of scan.groups) {
+    for (const session of group.sessions) {
+      if (titleIds.length >= settings.titleLimit) break
+      titleIds.push(session.id)
+    }
+  }
+  if (titleIds.length > 0 && typeof ctx.sessionQuery.readTitleSnapshots === 'function') {
+    try {
+      const observations = await ctx.sessionQuery.readTitleSnapshots(titleIds)
+      const titles = new Map()
+      for (const observation of observations ?? []) {
+        if (observation?.status !== 'fulfilled') continue
+        const title = observation.value?.title?.title
+        if (typeof title === 'string' && title.length > 0) titles.set(observation.sessionId, title)
+      }
+      for (const group of scan.groups) {
+        for (const session of group.sessions) {
+          const title = titles.get(session.id)
+          if (title !== undefined) session.title = title
+        }
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`lmw-plugin: reading session titles failed: ${errorMessage(error)}`)
+    }
+  }
+
+  const groups = []
+  for (const group of scan.groups) {
+    groups.push({
+      cwd: group.cwd,
+      exists: await isDirectory(group.cwd),
+      sessionCount: group.sessions.length,
+      sessions: group.sessions,
+    })
+  }
+
+  const warm = missingTitleCacheHeaders(ctx, records, assigned)
+
+  return {
+    body: {
+      ok: true,
+      home,
+      sessionsDir: { path: sessionsDir, exists: sessionsDirExists },
+      skillDir: { path: skillDir, exists: skillDirExists },
+      counts: {
+        workspaces: workspaces.length,
+        assignedSessions: assigned.size,
+        unassignedSessions: scan.total,
+        unassignedDirectories: groups.length,
+      },
+      unassignable: scan.unassignable,
+      groups,
+      titleWarm: { pending: warm.length },
+      config: {
+        autoOpenOnStartup: settings.autoOpenOnStartup !== false,
+        includeSubagentSessions: settings.includeSubagentSessions === true,
+        includeArchivedSessions: true,
+      },
+      generatedAt: new Date().toISOString(),
+    },
+    warm,
+  }
+}
+
+/**
+ * Apply one assignment request. The client never supplies a path: the Host
+ * re-derives every cwd from the current session corpus, so a stale or hostile
+ * body can only name Session ids.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ * @param {typeof DEFAULTS} settings - effective settings.
+ * @param {unknown} body - parsed request body.
+ * @returns {Promise<{ status: number, payload: Record<string, unknown> }>} HTTP status and body.
+ */
+async function applyAssignment(ctx, settings, body) {
+  const requested = normalizeRequestedIds(body?.sessionIds, settings.maxSessions)
+  if (requested.length === 0) {
+    return {
+      status: 400,
+      payload: { ok: false, error: { code: 'no-sessions', message: 'the request selected no sessions' } },
+    }
+  }
+  const records = await ctx.sessionQuery.listSessions()
+  const assigned = assignedSessionIds(ctx.workspaceRegistry.list())
+  const plan = planAssignment(records, assigned, requested, settings)
+
+  const failed = []
+  const skipped = plan.alreadyAssigned.map((sessionId) => ({ sessionId, code: 'already-assigned' }))
+  for (const sessionId of plan.unknown) {
+    failed.push({
+      sessionId,
+      code: 'not-assignable',
+      message: 'the stored session has no usable cwd, is a subagent session, or is no longer stored',
+    })
+  }
+
+  const touched = []
+  let attached = 0
+  const cwds = [...plan.byCwd.keys()].sort((left, right) => left.localeCompare(right))
+  for (const cwd of cwds) {
+    const sessionIds = plan.byCwd.get(cwd) ?? []
+    let canonical
+    try {
+      canonical = await realpath(cwd)
+    } catch (error) {
+      for (const sessionId of sessionIds) {
+        failed.push({ sessionId, code: 'cwd-unresolvable', message: errorMessage(error) })
+      }
+      continue
+    }
+    if (!(await isDirectory(canonical))) {
+      for (const sessionId of sessionIds) {
+        failed.push({ sessionId, code: 'cwd-not-directory', message: `'${cwd}' is not a directory` })
+      }
+      continue
+    }
+    let existing
+    try {
+      existing = await ctx.workspaceRegistry.resolveByPath(canonical)
+    } catch {
+      existing = undefined
+    }
+    let workspace
+    try {
+      workspace = await ctx.workspaceRegistry.create(canonical)
+    } catch (error) {
+      for (const sessionId of sessionIds) {
+        failed.push({ sessionId, code: 'workspace-create-failed', message: errorMessage(error) })
+      }
+      continue
+    }
+    touched.push({
+      workspaceId: workspace.id,
+      path: workspace.path,
+      title: workspace.title,
+      created: existing === undefined,
+    })
+    for (const sessionId of sessionIds) {
+      try {
+        await workspace.attachSession(sessionId)
+        attached += 1
+      } catch (error) {
+        failed.push({ sessionId, code: 'attach-failed', message: errorMessage(error) })
+      }
+    }
+  }
+
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      assigned: attached,
+      workspaces: touched,
+      skipped,
+      failed,
+    },
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Session import                                                      */
+/* ------------------------------------------------------------------ */
+
+/** Path-safe single segment for a Session id (mirrors the JSONL backend). */
+function encodeSegment(raw) {
+  if (raw.length === 0) throw new Error('cannot encode an empty path segment')
+  if (raw === '.') return '~002E'
+  if (raw === '..') return '~002E~002E'
+  let out = ''
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) out += ch
+    else out += `~${code.toString(16).toUpperCase().padStart(4, '0')}`
+  }
+  return out
+}
+
+/** Human-navigable project folder for one cwd (mirrors the JSONL backend). */
+function projectKey(cwd) {
+  let readable = ''
+  let separatorRun = false
+  for (let i = 0; i < cwd.length; i++) {
+    const code = cwd.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separatorRun) readable += '-'
+      separatorRun = true
+    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      readable += ch
+      separatorRun = false
+    } else {
+      readable += `~${code.toString(16).toUpperCase().padStart(4, '0')}`
+      separatorRun = false
+    }
+  }
+  const slug = readable.replace(/^-+/, '') || 'root'
+  return `--${slug.slice(0, 251)}--`
+}
+
+/** The canonical generation path a stored Session with this header occupies. */
+function targetSessionPath(root, cwd, id, compression) {
+  const project = cwd === undefined ? '_no-cwd' : projectKey(cwd)
+  const suffix = compression === 'zstd' ? '.jsonl.zstd' : '.jsonl'
+  return join(root, project, encodeSegment(id), `session.v${SESSION_FORMAT_VERSION}${suffix}`)
+}
+
+/** Parse and validate one DSH session header line (the first JSONL record). */
+function parseSessionHeaderLine(text) {
+  const line = text.split('\n', 1)[0]
+  let header
+  try {
+    header = JSON.parse(line)
+  } catch {
+    throw new Error('会话文件首行不是合法的 JSON 头')
+  }
+  if (header === null || typeof header !== 'object' || Array.isArray(header)) {
+    throw new Error('会话文件首行不是会话头')
+  }
+  if (header.type !== 'session') throw new Error('会话文件首行缺少 type: session')
+  if (header.version !== SESSION_FORMAT_VERSION) {
+    throw new Error(`不支持的会话格式版本 v${String(header.version)}（需要 v${SESSION_FORMAT_VERSION}）`)
+  }
+  if (typeof header.id !== 'string' || header.id.length === 0) throw new Error('会话头缺少 id')
+  if (typeof header.createdAt !== 'number') throw new Error('会话头缺少 createdAt')
+  if (header.cwd !== undefined && (typeof header.cwd !== 'string' || !isAbsolute(header.cwd))) {
+    throw new Error('会话头的 cwd 不是绝对路径')
+  }
+  return header
+}
+
+/** Read one session file's header without decoding its event body. */
+async function readSessionHeaderFromFile(file) {
+  const info = await stat(file)
+  if (info.size === 0) throw new Error('会话文件为空')
+  if (!file.endsWith('.zstd')) {
+    const handle = await open(file, 'r')
+    try {
+      const buffer = Buffer.alloc(Math.min(info.size, 64 * 1024))
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+      return parseSessionHeaderLine(buffer.subarray(0, bytesRead).toString('utf8'))
+    } finally {
+      await handle.close()
+    }
+  }
+  let length = Math.min(info.size, 64 * 1024)
+  for (;;) {
+    const handle = await open(file, 'r')
+    try {
+      const buffer = Buffer.alloc(length)
+      const { bytesRead } = await handle.read(buffer, 0, length, 0)
+      try {
+        return parseSessionHeaderLine(zstdDecompressSync(buffer.subarray(0, bytesRead)).toString('utf8'))
+      } catch (error) {
+        if (length >= info.size) throw error
+      }
+    } finally {
+      await handle.close()
+    }
+    length = Math.min(info.size, length * 8)
+  }
+}
+
+/** Collect canonical session files under a user-selected directory (bounded). */
+async function collectSessionFiles(dir, limit, depth = 0) {
+  if (limit <= 0 || depth > 3) return []
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const files = []
+  for (const entry of entries) {
+    if (files.length >= limit) return files
+    const path = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      files.push(...await collectSessionFiles(path, limit - files.length, depth + 1))
+    } else if (entry.isFile() && SESSION_FILE_NAME.test(entry.name)) {
+      files.push(path)
+    }
+  }
+  return files
+}
+
+/** The artifact encoding in use, inferred from the stored sessions. */
+function targetCompression(snapshots) {
+  for (const snapshot of snapshots) {
+    const path = snapshot.location?.path
+    if (typeof path !== 'string') continue
+    if (path.endsWith('.jsonl.zstd')) return 'zstd'
+    if (path.endsWith('.jsonl')) return 'none'
+  }
+  return 'zstd'
+}
+
+/**
+ * Scan an import source and classify every session against the stored corpus.
+ * @returns {{ status: number, payload: Record<string, unknown> }} HTTP status and body.
+ */
+async function scanImportSource(ctx, settings, rawPath) {
+  const source = typeof rawPath === 'string' ? rawPath.trim() : ''
+  if (source.length === 0) {
+    return { status: 400, payload: { ok: false, error: { code: 'no-path', message: '请填写要导入的目录' } } }
+  }
+  if (!isAbsolute(source)) {
+    return { status: 400, payload: { ok: false, error: { code: 'relative-path', message: '目录必须是绝对路径' } } }
+  }
+  let info
+  try {
+    info = await stat(source)
+  } catch {
+    return { status: 400, payload: { ok: false, error: { code: 'missing-dir', message: `目录不存在或无法访问：${source}` } } }
+  }
+  if (!info.isDirectory()) {
+    return { status: 400, payload: { ok: false, error: { code: 'not-dir', message: '目标不是目录' } } }
+  }
+  const root = join(resolveDshHome(settings), 'sessions')
+  const snapshots = await ctx.sessionPersistence.list()
+  const existing = new Map()
+  for (const snapshot of snapshots) existing.set(String(snapshot.header.id), snapshot)
+  const compression = targetCompression(snapshots)
+  const files = await collectSessionFiles(source, settings.importMaxFiles)
+  if (files.length === 0) {
+    return {
+      status: 422,
+      payload: {
+        ok: false,
+        error: { code: 'no-sessions', message: '目录下没有找到 DSH 会话文件（session.v4.jsonl.zstd）' },
+        source,
+      },
+    }
+  }
+
+  const entries = []
+  const seen = new Map()
+  let skippedSubagent = 0
+  let skippedLarge = 0
+  for (const file of files) {
+    let header
+    let size = 0
+    let mtime = 0
+    try {
+      const fileStat = await stat(file)
+      size = fileStat.size
+      mtime = fileStat.mtimeMs
+      if (size > settings.importMaxFileBytes) {
+        skippedLarge += 1
+        continue
+      }
+      header = await readSessionHeaderFromFile(file)
+    } catch (error) {
+      entries.push({
+        id: file,
+        cwd: undefined,
+        createdAt: 0,
+        status: 'invalid',
+        warning: null,
+        reason: errorMessage(error),
+        sourceFile: file,
+        sourceBytes: size,
+        sourceMtime: mtime,
+      })
+      continue
+    }
+    if (header.origin === 'subagent') {
+      skippedSubagent += 1
+      continue
+    }
+    const sourceIsZstd = file.endsWith('.zstd')
+    if (sourceIsZstd !== (compression === 'zstd')) {
+      entries.push({
+        id: String(header.id),
+        cwd: header.cwd,
+        createdAt: header.createdAt,
+        status: 'invalid',
+        warning: null,
+        reason: `会话文件的压缩格式（${sourceIsZstd ? 'zstd' : 'plain'}）与当前会话目录（${compression}）不一致`,
+        sourceFile: file,
+        sourceBytes: size,
+        sourceMtime: mtime,
+      })
+      continue
+    }
+    const id = String(header.id)
+    if (seen.has(id)) {
+      entries.push({
+        id,
+        cwd: header.cwd,
+        createdAt: header.createdAt,
+        status: 'duplicate',
+        warning: null,
+        reason: '同一会话在该目录中出现了多次，已跳过后续副本',
+        sourceFile: file,
+        sourceBytes: size,
+        sourceMtime: mtime,
+      })
+      continue
+    }
+    seen.set(id, file)
+    const snapshot = existing.get(id)
+    const entry = {
+      id,
+      cwd: header.cwd,
+      createdAt: header.createdAt,
+      sourceFile: file,
+      sourceBytes: size,
+      sourceMtime: mtime,
+      existingBytes: snapshot?.sizeBytes,
+      existingMtime: undefined,
+      existingPath: snapshot?.location?.path,
+      status: 'new',
+      warning: null,
+      reason: undefined,
+    }
+    if (snapshot === undefined) {
+      entries.push(entry)
+      continue
+    }
+    const live = typeof ctx.sessions?.get === 'function' ? ctx.sessions.get(id) : undefined
+    if (live !== undefined) {
+      entry.status = 'live'
+      entry.reason = '该会话正在 DSH 中打开，不能替换'
+      entries.push(entry)
+      continue
+    }
+    if ((snapshot.header.cwd ?? '') !== (header.cwd ?? '')) {
+      entry.status = 'conflict'
+      entry.reason = '同一会话 ID 的工作区不一致，不能替换'
+      entries.push(entry)
+      continue
+    }
+    if (typeof snapshot.location?.path === 'string') {
+      try {
+        entry.existingMtime = (await stat(snapshot.location.path)).mtimeMs
+      } catch {
+        entry.existingMtime = undefined
+      }
+    }
+    const larger = size > (snapshot.sizeBytes ?? 0)
+    const newer = entry.existingMtime !== undefined && mtime > entry.existingMtime
+    if (!larger && !newer) {
+      entry.status = 'unchanged'
+      entry.reason = '目录内副本不比现有会话更大或更新'
+      entries.push(entry)
+      continue
+    }
+    entry.status = 'replace'
+    entry.warning = larger && newer ? null : (larger ? 'larger-only' : 'newer-only')
+    entries.push(entry)
+  }
+
+  const addable = entries.filter((entry) => entry.status === 'new' || entry.status === 'replace')
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      source,
+      root,
+      compression,
+      entries,
+      scannedFiles: files.length,
+      counts: {
+        total: entries.length,
+        addable: addable.length,
+        new: entries.filter((entry) => entry.status === 'new').length,
+        replace: entries.filter((entry) => entry.status === 'replace').length,
+        unchanged: entries.filter((entry) => entry.status === 'unchanged').length,
+        blocked: entries.filter((entry) => entry.status === 'live' || entry.status === 'conflict').length,
+        invalid: entries.filter((entry) => entry.status === 'invalid' || entry.status === 'duplicate').length,
+        skippedSubagent,
+        skippedLarge,
+      },
+      generatedAt: new Date().toISOString(),
+    },
+  }
+}
+
+/** Fold and persist one session's projection cache (fail-soft). */
+async function warmOneSession(ctx, id, settings) {
+  const cache = typeof ctx.get === 'function' ? ctx.get('sessionProjectionCache') : undefined
+  if (cache === undefined || typeof cache.coldSnapshot !== 'function') return
+  try {
+    const log = await ctx.sessionQuery.readSession(id)
+    const events = Array.isArray(log?.events) ? log.events : []
+    if (events.length <= settings.warmMaxEvents) {
+      cache.coldSnapshot(log.session, log.inheritedEventCount, events)
+    }
+  } catch (error) {
+    ctx.logger?.warn?.(`lmw-plugin: warming title cache for "${id}" failed: ${errorMessage(error)}`)
+  }
+}
+
+/**
+ * Copy the selected sessions into the DSH session root, replacing identical
+ * ones (guarded by a backup) and assigning new ones through the workspace
+ * registry, then warm their titles.
+ * @returns {{ status: number, payload: Record<string, unknown> }} HTTP status and body.
+ */
+async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
+  const ids = normalizeRequestedIds(requestedIds, settings.importMaxFiles)
+  if (ids.length === 0) {
+    return { status: 400, payload: { ok: false, error: { code: 'no-sessions', message: '未选择要添加的会话' } } }
+  }
+  const scan = await scanImportSource(ctx, settings, rawPath)
+  if (scan.status !== 200) return scan
+  const root = scan.payload.root
+  const compression = scan.payload.compression
+  const byId = new Map()
+  for (const entry of scan.payload.entries) {
+    if (entry.id !== entry.sourceFile) byId.set(entry.id, entry)
+  }
+
+  const results = []
+  let added = 0
+  let replaced = 0
+  let failed = 0
+  let skipped = 0
+  for (const id of ids) {
+    const entry = byId.get(id)
+    if (entry === undefined) {
+      results.push({ sessionId: id, action: 'failed', message: '该会话不在本次识别结果中' })
+      failed += 1
+      continue
+    }
+    if (entry.status === 'new') {
+      try {
+        const target = targetSessionPath(root, entry.cwd, id, compression)
+        await mkdir(dirname(target), { recursive: true })
+        await copyFile(entry.sourceFile, target)
+        let workspace
+        if (typeof entry.cwd === 'string' && entry.cwd.length > 0) {
+          try {
+            const canonical = await realpath(entry.cwd)
+            if (await isDirectory(canonical)) {
+              workspace = await ctx.workspaceRegistry.create(canonical)
+              await workspace.attachSession(id)
+            }
+          } catch (error) {
+            ctx.logger?.warn?.(`lmw-plugin: assigning imported session "${id}" failed: ${errorMessage(error)}`)
+          }
+        }
+        await warmOneSession(ctx, id, settings)
+        results.push({
+          sessionId: id,
+          action: 'added',
+          cwd: entry.cwd,
+          workspace: workspace === undefined
+            ? undefined
+            : { workspaceId: workspace.id, path: workspace.path, title: workspace.title },
+        })
+        added += 1
+      } catch (error) {
+        results.push({ sessionId: id, action: 'failed', message: errorMessage(error) })
+        failed += 1
+      }
+      continue
+    }
+    if (entry.status === 'replace') {
+      const live = typeof ctx.sessions?.get === 'function' ? ctx.sessions.get(id) : undefined
+      if (live !== undefined || typeof entry.existingPath !== 'string') {
+        results.push({ sessionId: id, action: 'skipped', message: live !== undefined ? '该会话正在使用中' : '找不到现有会话文件' })
+        skipped += 1
+        continue
+      }
+      const backup = `${entry.existingPath}.lmw-bak`
+      try {
+        await copyFile(entry.existingPath, backup)
+        try {
+          await copyFile(entry.sourceFile, entry.existingPath)
+        } catch (error) {
+          try {
+            await copyFile(backup, entry.existingPath)
+          } catch {
+            // The backup file remains for manual recovery.
+          }
+          throw error
+        }
+        await warmOneSession(ctx, id, settings)
+        results.push({ sessionId: id, action: 'replaced', cwd: entry.cwd })
+        replaced += 1
+      } catch (error) {
+        results.push({ sessionId: id, action: 'failed', message: errorMessage(error) })
+        failed += 1
+      } finally {
+        await rm(backup, { force: true }).catch(() => {})
+      }
+      continue
+    }
+    results.push({ sessionId: id, action: 'skipped', message: entry.reason ?? entry.status })
+    skipped += 1
+  }
+
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      source: scan.payload.source,
+      results,
+      counts: { added, replaced, failed, skipped },
+      generatedAt: new Date().toISOString(),
+    },
+  }
+}
+
+/**
+ * Register the three routes on the composition's web server.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ * @param {typeof DEFAULTS} settings - effective settings.
+ */
+export function apply(ctx, config) {
+  const settings = resolveSettings(config)
+  const connection = Reflect.get(ctx, 'connection')
+  const rejected = (req, res) => {
+    let rejection
+    try {
+      rejection = connection?.requestRejection?.(req)
+    } catch {
+      rejection = 403
+    }
+    if (rejection === undefined) return false
+    res.statusCode = rejection
+    res.end()
+    return true
+  }
+  const internalFailure = (res, error, label) => {
+    ctx.logger?.warn?.(`lmw-plugin: ${label} failed: ${errorMessage(error)}`)
+    sendJson(res, 500, { ok: false, error: { code: 'internal', message: errorMessage(error) } })
+  }
+
+  // One background warm pass at a time; a later scan picks up whatever it missed.
+  let warming = false
+  const startWarm = (headers) => {
+    if (warming || headers.length === 0) return
+    warming = true
+    void warmTitleCache(ctx, headers, settings)
+      .catch((error) => {
+        ctx.logger?.warn?.(`lmw-plugin: title warm pass failed: ${errorMessage(error)}`)
+      })
+      .finally(() => {
+        warming = false
+      })
+  }
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: STATE_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'GET') {
+        sendMethodNotAllowed(res, 'GET')
+        return
+      }
+      try {
+        const { body, warm } = await buildState(ctx, settings)
+        sendJson(res, 200, body)
+        if (settings.warmTitleCache !== false) startWarm(warm)
+      } catch (error) {
+        internalFailure(res, error, 'state scan')
+      }
+    },
+  }), `lmw-plugin: GET ${STATE_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: ASSIGN_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res, 'POST')
+        return
+      }
+      if (!isJsonRequest(req)) {
+        sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: 'content-type must be application/json' } })
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: { code: 'bad-body', message: 'the request body was rejected' } })
+        return
+      }
+      try {
+        const result = await applyAssignment(ctx, settings, body.value)
+        sendJson(res, result.status, result.payload)
+      } catch (error) {
+        internalFailure(res, error, 'assignment')
+      }
+    },
+  }), `lmw-plugin: POST ${ASSIGN_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: SKILLS_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res, 'POST')
+        return
+      }
+      if (!isJsonRequest(req)) {
+        sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: 'content-type must be application/json' } })
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: { code: 'bad-body', message: 'the request body was rejected' } })
+        return
+      }
+      if (body.value?.action !== 'create') {
+        sendJson(res, 400, { ok: false, error: { code: 'unsupported-action', message: 'action must be "create"' } })
+        return
+      }
+      const skillDir = join(resolveDshHome(settings), 'skills')
+      try {
+        const existed = await isDirectory(skillDir)
+        if (!existed) await mkdir(skillDir, { recursive: true })
+        sendJson(res, 200, { ok: true, path: skillDir, exists: true, created: !existed })
+      } catch (error) {
+        internalFailure(res, error, 'skills directory creation')
+      }
+    },
+  }), `lmw-plugin: POST ${SKILLS_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: IMPORT_SCAN_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res, 'POST')
+        return
+      }
+      if (!isJsonRequest(req)) {
+        sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: 'content-type must be application/json' } })
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: { code: 'bad-body', message: 'the request body was rejected' } })
+        return
+      }
+      try {
+        const result = await scanImportSource(ctx, settings, body.value?.path)
+        sendJson(res, result.status, result.payload)
+      } catch (error) {
+        internalFailure(res, error, 'import scan')
+      }
+    },
+  }), `lmw-plugin: POST ${IMPORT_SCAN_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: IMPORT_APPLY_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res, 'POST')
+        return
+      }
+      if (!isJsonRequest(req)) {
+        sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: 'content-type must be application/json' } })
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: { code: 'bad-body', message: 'the request body was rejected' } })
+        return
+      }
+      try {
+        const result = await applyImportSelection(ctx, settings, body.value?.path, body.value?.sessionIds)
+        sendJson(res, result.status, result.payload)
+      } catch (error) {
+        internalFailure(res, error, 'import apply')
+      }
+    },
+  }), `lmw-plugin: POST ${IMPORT_APPLY_PATH}`)
+}

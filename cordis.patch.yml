@@ -1,0 +1,5 @@
+# Insert the lmw-plugin Host row. The client half lives in the same package
+# (`dsh.client`), so one row serves both faces.
+- insert:
+    - id: lmw-plugin
+      name: 'dsh-lmw-plugin'
