@@ -40,6 +40,12 @@ const MAX_BODY_BYTES = 64 * 1024
 const SESSION_FILE_NAME = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/
 /** Current Session format version this bundle understands. */
 const SESSION_FORMAT_VERSION = 4
+/** Zstandard frame magic, used to locate frame boundaries without decompressing. */
+const ZSTD_MAGIC = 0xfd2fb528
+/** A session event line that proves the session holds a real conversation. */
+const USER_MESSAGE_PREFIX = '{"type":"user/message"'
+/** Compressed bytes read to look for the first user message; leftovers stay conservative. */
+const EMPTY_SESSION_PROBE_BYTES = 128 * 1024
 
 /** Bundle defaults; a profile patch row may override any of them. */
 const DEFAULTS = {
@@ -495,8 +501,108 @@ async function readSessionHeaderFromFile(file) {
   }
 }
 
-/** Collect canonical session files under a user-selected directory (bounded). */
-async function collectSessionFiles(dir, limit, depth = 0) {
+/**
+ * Locate complete Zstandard frames in a concatenated session container without
+ * decompressing their blocks. Mirrors the persistence backend's frame scan so a
+ * bounded prefix can be decoded frame by frame.
+ * @param {Buffer} buffer - bytes read from the session file.
+ * @returns {{ frames: { start: number, end: number }[], tornStart?: number }} frame ranges.
+ */
+function scanZstdFrameRanges(buffer) {
+  const frames = []
+  let offset = 0
+  while (offset < buffer.length) {
+    const start = offset
+    if (buffer.length - offset < 4) return { frames, tornStart: start }
+    if (buffer.readUInt32LE(offset) !== ZSTD_MAGIC) throw new Error('会话文件包含损坏的 zstd 帧')
+    offset += 4
+    if (offset === buffer.length) return { frames, tornStart: start }
+    const descriptor = buffer.readUInt8(offset)
+    offset += 1
+    if ((descriptor & 0x18) !== 0) throw new Error('会话文件包含保留位的 zstd 帧')
+    const contentSizeFlag = descriptor >>> 6
+    const singleSegment = (descriptor & 0x20) !== 0
+    const checksum = (descriptor & 0x04) !== 0
+    const dictionaryFlag = descriptor & 0x03
+    const dictionaryBytes = dictionaryFlag === 3 ? 4 : dictionaryFlag
+    const contentSizeBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : 1 << contentSizeFlag
+    offset += (singleSegment ? 0 : 1) + dictionaryBytes + contentSizeBytes
+    if (offset > buffer.length) return { frames, tornStart: start }
+    for (;;) {
+      if (buffer.length - offset < 3) return { frames, tornStart: start }
+      const blockHeader = buffer.readUIntLE(offset, 3)
+      offset += 3
+      const lastBlock = (blockHeader & 1) !== 0
+      const blockType = (blockHeader >>> 1) & 0x03
+      if (blockType === 0x03) throw new Error('会话文件包含保留类型的 zstd 块')
+      const payloadBytes = blockType === 0x01 ? 1 : blockHeader >>> 3
+      if (buffer.length - offset < payloadBytes) return { frames, tornStart: start }
+      offset += payloadBytes
+      if (lastBlock) break
+    }
+    if (checksum) {
+      if (buffer.length - offset < 4) return { frames, tornStart: start }
+      offset += 4
+    }
+    frames.push({ start, end: offset })
+  }
+  return { frames }
+}
+
+/** @returns {boolean} whether decoded JSONL text holds a user message. */
+function textHasUserMessage(text) {
+  for (const line of text.split('\n')) {
+    if (line.startsWith(USER_MESSAGE_PREFIX)) return true
+  }
+  return false
+}
+
+/**
+ * Whether a session file holds at least one user message. Sessions created but
+ * never used store only setup events (permission/sandbox/approval) and DSH shows
+ * them as untitled ("未命名"); importing them adds nothing. A file larger than
+ * the probe window, a torn frame, a corrupt frame, or a seeded header is treated
+ * as non-empty so a real session is never excluded by mistake.
+ * @param {string} file - absolute session file path.
+ * @param {number} size - file size in bytes.
+ * @returns {Promise<boolean>} true when the session has conversation content.
+ */
+async function sessionHasUserMessage(file, size) {
+  if (size <= 0) return false
+  const limit = Math.min(size, EMPTY_SESSION_PROBE_BYTES)
+  const handle = await open(file, 'r')
+  let buffer
+  try {
+    buffer = Buffer.alloc(limit)
+    const { bytesRead } = await handle.read(buffer, 0, limit, 0)
+    buffer = buffer.subarray(0, bytesRead)
+  } finally {
+    await handle.close()
+  }
+  if (!file.endsWith('.zstd')) {
+    if (textHasUserMessage(buffer.toString('utf8'))) return true
+    return buffer.length < size
+  }
+  let scan
+  try {
+    scan = scanZstdFrameRanges(buffer)
+  } catch {
+    return true
+  }
+  for (const range of scan.frames) {
+    let text
+    try {
+      text = zstdDecompressSync(buffer.subarray(range.start, range.end)).toString('utf8')
+    } catch {
+      return true
+    }
+    if (textHasUserMessage(text)) return true
+  }
+  if (buffer.length < size || scan.tornStart !== undefined) return true
+  return false
+}
+
+/** Collect canonical session files under a user-selected directory (bounded). */async function collectSessionFiles(dir, limit, depth = 0) {
   if (limit <= 0 || depth > 3) return []
   let entries
   try {
@@ -617,6 +723,31 @@ async function scanImportSource(ctx, settings, rawPath) {
       continue
     }
     const id = String(header.id)
+    // A session created but never used stores only setup events and renders as
+    // "未命名" in DSH; it carries nothing worth importing, so it is never
+    // addable. Seeded logs inherit a predecessor's content and are exempt.
+    if (header.isSeeded !== true) {
+      let hasConversation = true
+      try {
+        hasConversation = await sessionHasUserMessage(file, size)
+      } catch {
+        hasConversation = true
+      }
+      if (!hasConversation) {
+        entries.push({
+          id,
+          cwd: header.cwd,
+          createdAt: header.createdAt,
+          status: 'empty',
+          warning: null,
+          reason: '空会话：没有任何对话消息，DSH 中显示为「未命名」',
+          sourceFile: file,
+          sourceBytes: size,
+          sourceMtime: mtime,
+        })
+        continue
+      }
+    }
     if (seen.has(id)) {
       entries.push({
         id,
@@ -700,7 +831,9 @@ async function scanImportSource(ctx, settings, rawPath) {
         new: entries.filter((entry) => entry.status === 'new').length,
         replace: entries.filter((entry) => entry.status === 'replace').length,
         unchanged: entries.filter((entry) => entry.status === 'unchanged').length,
-        blocked: entries.filter((entry) => entry.status === 'live' || entry.status === 'conflict').length,
+        empty: entries.filter((entry) => entry.status === 'empty').length,
+        blocked: entries.filter((entry) => entry.status === 'live' || entry.status === 'conflict'
+          || entry.status === 'empty').length,
         invalid: entries.filter((entry) => entry.status === 'invalid' || entry.status === 'duplicate').length,
         skippedSubagent,
         skippedLarge,
