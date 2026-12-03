@@ -85,6 +85,7 @@ window.__ModuleLoader__.load({
         'result.rescan': 'Scan again',
         'result.close': 'Close',
         'unassignable': '{n} more sessions cannot be assigned (no cwd or outdated log format).',
+        'unassignableEmpty': '{n} empty sessions (no conversation yet) are hidden.',
         'reload.action': 'Reload the page',
         'import.footer': 'Import sessions',
         'import.footerAria': 'Import sessions from a directory',
@@ -185,6 +186,7 @@ window.__ModuleLoader__.load({
         'result.rescan': '重新扫描',
         'result.close': '关闭',
         'unassignable': '另有 {n} 个会话无法分配（无 cwd 或旧格式日志）。',
+        'unassignableEmpty': '另有 {n} 个空会话（尚无对话内容）未列出。',
         'reload.action': '重新加载页面',
         'import.footer': '导入会话',
         'import.footerAria': '从目录导入会话',
@@ -937,6 +939,10 @@ window.__ModuleLoader__.load({
           : null
         const extra = (data.unassignable?.noCwd ?? 0) + (data.unassignable?.legacyFormat ?? 0)
         const extraNote = extra > 0 ? h('p', { className: 'lmw-note' }, tr('unassignable', { n: extra })) : null
+        const emptyCount = data.unassignable?.empty ?? 0
+        const emptyNote = emptyCount > 0
+          ? h('p', { className: 'lmw-note' }, tr('unassignableEmpty', { n: emptyCount }))
+          : null
         const sessionsPanel = h('section', { className: 'lmw-panel' },
           h('div', { className: 'lmw-panel-head' },
             h('span', { className: 'lmw-panel-title' }, tr('panel.sessions')),
@@ -952,7 +958,8 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', className: 'lmw-link', onClick: () => setSelected(new Set(assignableIds)) }, tr('toolbar.all')),
                 h('button', { type: 'button', className: 'lmw-link', onClick: () => setSelected(new Set()) }, tr('toolbar.none'))),
               h('div', { className: 'lmw-groups' }, groups.map(renderGroup))),
-          extraNote)
+          extraNote,
+          emptyNote)
         return h('div', { className: 'lmw-panels' },
           staleError,
           sessionsPanel,

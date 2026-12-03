@@ -46,6 +46,11 @@ const ZSTD_MAGIC = 0xfd2fb528
 const USER_MESSAGE_PREFIX = '{"type":"user/message"'
 /** Compressed bytes read to look for the first user message; leftovers stay conservative. */
 const EMPTY_SESSION_PROBE_BYTES = 128 * 1024
+/** Emptiness cache for assignment scans: session id -> { key, empty }. */
+const EMPTY_SESSION_CACHE = new Map()
+const EMPTY_SESSION_CACHE_LIMIT = 5000
+/** New file probes one assignment scan may run; cached ids do not count. */
+const EMPTY_SESSION_CHECK_LIMIT = 500
 
 /** Bundle defaults; a profile patch row may override any of them. */
 const DEFAULTS = {
@@ -236,7 +241,8 @@ async function buildState(ctx, settings) {
   ])
   const workspaces = ctx.workspaceRegistry.list()
   const assigned = assignedSessionIds(workspaces)
-  const scan = collectUnassigned(records, assigned, settings)
+  const candidates = collectUnassigned(records, assigned, settings)
+  const scan = withoutEmptySessions(candidates, await findEmptySessions(ctx, candidates))
 
   const titleIds = []
   for (const group of scan.groups) {
@@ -600,6 +606,71 @@ async function sessionHasUserMessage(file, size) {
   }
   if (buffer.length < size || scan.tornStart !== undefined) return true
   return false
+}
+
+/**
+ * Locate the scan's Sessions that hold no user message: created but never
+ * used, shown by DSH as untitled. Assigning them would add a Workspace whose
+ * only members are blank, so the assignment dialog hides them. Snapshots come
+ * from the persistence index; the probe is bounded and cached by size+mtime.
+ * @returns {Promise<Set<string>>} ids of empty Sessions.
+ */
+async function findEmptySessions(ctx, scan) {
+  const empty = new Set()
+  let snapshots
+  try {
+    snapshots = await ctx.sessionPersistence.list()
+  } catch {
+    return empty
+  }
+  const byId = new Map()
+  for (const snapshot of snapshots) byId.set(String(snapshot.header.id), snapshot)
+  let probes = 0
+  for (const group of scan.groups) {
+    for (const session of group.sessions) {
+      const snapshot = byId.get(session.id)
+      const path = snapshot?.location?.path
+      if (typeof path !== 'string') continue
+      let info
+      try {
+        info = await stat(path)
+      } catch {
+        continue
+      }
+      const key = `${info.size}:${info.mtimeMs}`
+      const cached = EMPTY_SESSION_CACHE.get(session.id)
+      if (cached !== undefined && cached.key === key) {
+        if (cached.empty) empty.add(session.id)
+        continue
+      }
+      if (probes >= EMPTY_SESSION_CHECK_LIMIT) continue
+      probes += 1
+      let hasMessage = true
+      try {
+        hasMessage = await sessionHasUserMessage(path, info.size)
+      } catch {
+        hasMessage = true
+      }
+      if (EMPTY_SESSION_CACHE.size >= EMPTY_SESSION_CACHE_LIMIT) EMPTY_SESSION_CACHE.clear()
+      EMPTY_SESSION_CACHE.set(session.id, { key, empty: !hasMessage })
+      if (!hasMessage) empty.add(session.id)
+    }
+  }
+  return empty
+}
+
+/** Drop empty Sessions from a scan and report how many were hidden. */
+function withoutEmptySessions(scan, emptyIds) {
+  if (emptyIds.size === 0) return scan
+  const groups = []
+  let total = 0
+  for (const group of scan.groups) {
+    const sessions = group.sessions.filter((session) => !emptyIds.has(session.id))
+    if (sessions.length === 0) continue
+    groups.push({ cwd: group.cwd, sessions })
+    total += sessions.length
+  }
+  return { groups, total, unassignable: { ...scan.unassignable, empty: emptyIds.size } }
 }
 
 /** Collect canonical session files under a user-selected directory (bounded). */async function collectSessionFiles(dir, limit, depth = 0) {
