@@ -133,6 +133,16 @@ window.__ModuleLoader__.load({
         'import.blocked.title': 'Not addable ({n})',
         'import.none': 'No addable sessions.',
         'import.count': '{n} sessions',
+        'sort.footer': 'Sort workspaces',
+        'sort.title': 'Sort workspaces',
+        'sort.hint': 'Reorders the sidebar groups; the order is saved for this profile.',
+        'sort.byPath': 'By path name',
+        'sort.byName': 'By workspace name',
+        'sort.byActivity': 'By session activity',
+        'sort.applying': 'Reordering…',
+        'offline.workspace': 'Workspace directory is missing (its drive may be unplugged)',
+        'offline.session': 'The workspace directory of this session is missing (its drive may be unplugged)',
+        'offline.input': 'This workspace directory is missing, so input is disabled',
       },
       zh: {
         'footer.label': '会话分配检查',
@@ -234,6 +244,16 @@ window.__ModuleLoader__.load({
         'import.blocked.title': '不可添加的会话（{n}）',
         'import.none': '没有可添加的会话。',
         'import.count': '{n} 个会话',
+        'sort.footer': '工作区排序',
+        'sort.title': '工作区排序',
+        'sort.hint': '调整侧栏工作区分组的顺序，顺序会保存到当前 profile。',
+        'sort.byPath': '按路径名',
+        'sort.byName': '按工作区名',
+        'sort.byActivity': '按会话活跃度',
+        'sort.applying': '正在调整…',
+        'offline.workspace': '工作区目录不存在（可能所在磁盘已拔出）',
+        'offline.session': '该会话所属工作区目录不存在（可能所在磁盘已拔出）',
+        'offline.input': '该会话所属工作区目录不存在，无法输入',
       },
     }
 
@@ -1076,7 +1096,7 @@ window.__ModuleLoader__.load({
 
     /** One footer seat holding the three actions stacked, so labels stay readable. */
     function FooterActionsPanel(props) {
-      const { wide, store, importStore } = props
+      const { wide, store, importStore, sortStore } = props
       const tr = makeT(props.translate ?? props.t)
       const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot)
       const importSnapshot = useSyncExternalStore(importStore.subscribe, importStore.getSnapshot)
@@ -1113,6 +1133,13 @@ window.__ModuleLoader__.load({
           aria: tr('import.footerAria'),
           expanded: importSnapshot.dialogOpen === true,
           onClick: () => importStore.toggle(),
+        }),
+        h(FootRow, {
+          wide,
+          glyph: SORT_GLYPH,
+          label: tr('sort.footer'),
+          aria: tr('sort.title'),
+          onClick: () => sortStore.toggle(),
         }),
       )
     }
@@ -1552,6 +1579,220 @@ window.__ModuleLoader__.load({
     }
 
     /* ------------------------------------------------------------------ */
+    /* Workspace sort and offline guard                                    */
+    /* ------------------------------------------------------------------ */
+
+    const SORT_GLYPH = h(
+      'svg',
+      { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true', focusable: 'false' },
+      h('path', { d: 'M3 4.5h10M3 8h7M3 11.5h4', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round' }),
+    )
+
+    function createSortStore() {
+      let snapshot = { open: false, busy: false, error: null }
+      const listeners = new Set()
+      const publish = (patch) => {
+        snapshot = { ...snapshot, ...patch }
+        for (const listener of [...listeners]) {
+          try {
+            listener()
+          } catch (error) {
+            console.error('[lmw-plugin] sort listener failed:', error)
+          }
+        }
+      }
+      const apply = async (mode) => {
+        if (snapshot.busy) return
+        publish({ busy: true, error: null })
+        try {
+          await requestJson('POST', 'workspaces/sort', { mode })
+          publish({ busy: false, open: false })
+        } catch (error) {
+          publish({ busy: false, error: messageOf(error) })
+        }
+      }
+      return {
+        getSnapshot: () => snapshot,
+        subscribe: (listener) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        open: () => publish({ open: true, error: null }),
+        close: () => publish({ open: false, error: null }),
+        toggle: () => publish({ open: !snapshot.open, error: null }),
+        apply,
+      }
+    }
+
+    /** Always-mounted guard: mark Workspaces whose directory vanished and block them. */
+    function WorkspaceOfflineGuard(props) {
+      const tr = makeT(props.translate ?? props.t)
+      useEffect(() => {
+        let statuses = { workspaces: {}, sessions: {} }
+        let disposed = false
+        let timer = 0
+
+        const mark = () => {
+          for (const row of document.querySelectorAll('[data-row-key^="workspace:"]')) {
+            const id = row.getAttribute('data-row-key').slice('workspace:'.length)
+            const missing = statuses.workspaces[id] === true
+            row.toggleAttribute('data-lmw-offline', missing)
+            if (missing) {
+              row.setAttribute('title', tr('offline.workspace'))
+              row.setAttribute('aria-disabled', 'true')
+            } else {
+              row.removeAttribute('title')
+              row.removeAttribute('aria-disabled')
+            }
+          }
+          for (const row of document.querySelectorAll('[data-row-key^="session:"]')) {
+            const id = row.getAttribute('data-row-key').slice('session:'.length)
+            const missing = statuses.sessions[id] === true
+            row.toggleAttribute('data-lmw-offline', missing)
+            if (missing) {
+              row.setAttribute('title', tr('offline.session'))
+              row.setAttribute('aria-disabled', 'true')
+            } else {
+              row.removeAttribute('title')
+              row.removeAttribute('aria-disabled')
+            }
+          }
+          const selected = document.querySelector('[data-row-key^="session:"][aria-selected="true"]')
+          const sessionId = selected?.getAttribute('data-row-key')?.slice('session:'.length)
+          const offlineActive = sessionId !== undefined && statuses.sessions[sessionId] === true
+          const composer = document.querySelector('[data-lmw-composer]')
+            ?? document.querySelector('[contenteditable="true"]')
+          if (composer !== null) {
+            composer.setAttribute('data-lmw-composer', '')
+            composer.toggleAttribute('data-lmw-offline-composer', offlineActive)
+            if (offlineActive) {
+              composer.setAttribute('title', tr('offline.input'))
+              composer.setAttribute('aria-disabled', 'true')
+            } else {
+              composer.removeAttribute('title')
+              composer.removeAttribute('aria-disabled')
+            }
+          }
+        }
+
+        const schedule = () => {
+          if (timer !== 0) return
+          timer = window.setTimeout(() => {
+            timer = 0
+            mark()
+          }, 120)
+        }
+
+        const load = async () => {
+          try {
+            const data = await requestJson('GET', 'workspaces/status')
+            const workspaces = {}
+            const sessions = {}
+            for (const workspace of data.workspaces ?? []) {
+              workspaces[workspace.id] = workspace.missing === true
+              for (const sid of workspace.sessionIds ?? []) sessions[sid] = workspace.missing === true
+            }
+            if (!disposed) {
+              statuses = { workspaces, sessions }
+              mark()
+            }
+          } catch (error) {
+            console.error('[lmw-plugin] workspace status failed:', error)
+          }
+        }
+
+        const blockRow = (event) => {
+          const row = event.target instanceof Element ? event.target.closest('[data-lmw-offline]') : null
+          if (row === null) return
+          event.preventDefault()
+          event.stopPropagation()
+        }
+        const blockInput = (event) => {
+          const target = event.target instanceof Element ? event.target : null
+          if (target === null || target.closest('[data-lmw-offline-composer]') === null) return
+          event.preventDefault()
+          event.stopPropagation()
+        }
+
+        const observer = new MutationObserver(schedule)
+        observer.observe(document.body, { childList: true, subtree: true })
+        const unsubscribe = workspaces.list.subscribe(() => {
+          schedule()
+          void load()
+        })
+        document.addEventListener('click', blockRow, true)
+        document.addEventListener('keydown', blockRow, true)
+        for (const type of ['keydown', 'beforeinput', 'paste', 'drop']) document.addEventListener(type, blockInput, true)
+        const interval = window.setInterval(() => { void load() }, 20000)
+        void load()
+
+        return () => {
+          disposed = true
+          observer.disconnect()
+          unsubscribe()
+          window.clearInterval(interval)
+          document.removeEventListener('click', blockRow, true)
+          document.removeEventListener('keydown', blockRow, true)
+          for (const type of ['keydown', 'beforeinput', 'paste', 'drop']) document.removeEventListener(type, blockInput, true)
+          if (timer !== 0) window.clearTimeout(timer)
+          for (const row of document.querySelectorAll('[data-lmw-offline]')) {
+            row.removeAttribute('data-lmw-offline')
+            row.removeAttribute('aria-disabled')
+          }
+        }
+      }, [workspaces, tr])
+      return null
+    }
+
+    function SortDialog(props) {
+      const { store } = props
+      const tr = makeT(props.translate ?? props.t)
+      const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot)
+      const dialogRef = useRef(null)
+      useEffect(() => {
+        if (!snapshot.open) return undefined
+        const onKeyDown = (event) => {
+          if (event.key !== 'Escape') return
+          event.stopPropagation()
+          store.close()
+        }
+        document.addEventListener('keydown', onKeyDown, true)
+        const timer = window.setTimeout(() => dialogRef.current?.querySelector('button')?.focus(), 30)
+        return () => {
+          document.removeEventListener('keydown', onKeyDown, true)
+          window.clearTimeout(timer)
+        }
+      }, [snapshot.open, store])
+      if (!snapshot.open) return null
+      const option = (mode, label) => h('button', {
+        type: 'button',
+        className: 'lmw-button lmw-sort-option',
+        disabled: snapshot.busy,
+        onClick: () => { void store.apply(mode) },
+      }, label)
+      return h('div', {
+        className: 'lmw-backdrop',
+        onMouseDown: (event) => { if (event.target === event.currentTarget) store.close() },
+      },
+        h('section', { ref: dialogRef, className: 'lmw-dialog lmw-dialog-sm', role: 'dialog', 'aria-modal': 'true', 'aria-label': tr('sort.title') },
+          h('header', { className: 'lmw-header' },
+            h('div', { className: 'lmw-header-text' },
+              h('div', { className: 'lmw-title' }, tr('sort.title')),
+              h('div', { className: 'lmw-subtitle' }, tr('sort.hint'))),
+            h('button', { type: 'button', className: 'lmw-close', 'aria-label': tr('dialog.close'), onClick: () => store.close() },
+              h('svg', { width: 14, height: 14, viewBox: '0 0 14 14', 'aria-hidden': 'true' },
+                h('path', { d: 'M3 3l8 8M11 3l-8 8', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linecap': 'round' })))),
+          h('div', { className: 'lmw-body lmw-sort-body' },
+            snapshot.error !== null ? h('p', { className: 'lmw-error' }, snapshot.error) : null,
+            option('path', tr('sort.byPath')),
+            option('title', tr('sort.byName')),
+            option('activity', tr('sort.byActivity')),
+            snapshot.busy ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('sort.applying')) : null),
+          h('div', { className: 'lmw-footbar' },
+            h('button', { type: 'button', className: 'lmw-button', onClick: () => store.close() }, tr('dialog.close')))))
+    }
+
+    /* ------------------------------------------------------------------ */
     /* Workspace path subtitle decorator                                   */
     /* ------------------------------------------------------------------ */
 
@@ -1698,6 +1939,12 @@ window.__ModuleLoader__.load({
       '.lmw-confirm-text{margin:0;font-size:12.5px;line-height:18px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}',
       '.lmw-confirm-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}',
       '.lmw-body-fixed{display:flex;flex-direction:column;overflow:hidden}',
+      '.lmw-dialog-sm{width:min(440px,100%)}',
+      '.lmw-sort-body{display:flex;flex-direction:column;gap:8px}',
+      '.lmw-sort-option{justify-content:flex-start;width:100%}',
+      '[data-lmw-offline]{opacity:.45;filter:grayscale(1);cursor:not-allowed!important}',
+      '[data-lmw-offline] *{cursor:not-allowed!important}',
+      '[data-lmw-offline-composer]{opacity:.55;cursor:not-allowed!important}',
       '.lmw-import-body{display:flex;flex-direction:column;flex:1;min-height:0;gap:10px}',
       '.lmw-import-top{display:flex;flex-direction:column;gap:8px;flex:none;min-width:0}',
       '.lmw-import-scroll{flex:1;min-height:0;overflow-y:auto;padding-right:2px}',
@@ -1759,13 +2006,14 @@ window.__ModuleLoader__.load({
           },
           refreshSessions: refreshSessionList,
         })
+        const sortStore = createSortStore()
 
         ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
           name: 'sidebar.footer.action',
           id: 'lmw-footer',
           order: 250,
           locale: NS,
-          inject: () => ({ store, importStore, translate: t }),
+          inject: () => ({ store, importStore, sortStore, translate: t }),
         }, FooterActionsPanel))
 
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
@@ -1789,6 +2037,22 @@ window.__ModuleLoader__.load({
               : undefined,
           }),
         }, ImportDialog))
+
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'lmw-sort-dialog',
+          order: 620,
+          locale: NS,
+          inject: () => ({ store: sortStore, translate: t }),
+        }, SortDialog))
+
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'lmw-workspace-offline',
+          order: 920,
+          locale: NS,
+          inject: () => ({ workspaces: ctx.workspaces, translate: t }),
+        }, WorkspaceOfflineGuard))
 
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',

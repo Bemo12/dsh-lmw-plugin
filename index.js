@@ -35,6 +35,8 @@ const ASSIGN_PATH = '/lmw-plugin/assign'
 const SKILLS_PATH = '/lmw-plugin/skills'
 const IMPORT_SCAN_PATH = '/lmw-plugin/import/scan'
 const IMPORT_APPLY_PATH = '/lmw-plugin/import/apply'
+const WORKSPACE_STATUS_PATH = '/lmw-plugin/workspaces/status'
+const WORKSPACE_SORT_PATH = '/lmw-plugin/workspaces/sort'
 const MAX_BODY_BYTES = 64 * 1024
 /** One canonical DSH generation filename: `session.v4.jsonl.zstd` (or plain JSONL). */
 const SESSION_FILE_NAME = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/
@@ -914,6 +916,92 @@ async function scanImportSource(ctx, settings, rawPath) {
   }
 }
 
+/** Report each Workspace's directory state; sessions of a missing directory are offline. */
+async function collectWorkspaceStatus(ctx) {
+  const rows = []
+  for (const workspace of ctx.workspaceRegistry.list()) {
+    let missing = false
+    try {
+      missing = typeof workspace.status === 'function'
+        ? (await workspace.status()) === 'missing-dir'
+        : !(await isDirectory(workspace.path))
+    } catch {
+      missing = !(await isDirectory(workspace.path))
+    }
+    rows.push({
+      id: String(workspace.id),
+      path: workspace.path,
+      title: workspace.title,
+      missing,
+      sessionIds: (workspace.sessionIds ?? []).map(String),
+    })
+  }
+  return rows
+}
+
+/** Latest Session-log activity per Workspace, used by the activity sort. */
+async function workspaceActivity(ctx) {
+  let snapshots = []
+  try {
+    snapshots = await ctx.sessionPersistence.list()
+  } catch {
+    return new Map()
+  }
+  const sessionTime = new Map()
+  for (const snapshot of snapshots) {
+    const id = String(snapshot.header.id)
+    let time = typeof snapshot.header.createdAt === 'number' ? snapshot.header.createdAt : 0
+    const path = snapshot.location?.path
+    if (typeof path === 'string') {
+      try {
+        time = Math.max(time, (await stat(path)).mtimeMs)
+      } catch {
+        // A missing log keeps its header time.
+      }
+    }
+    sessionTime.set(id, time)
+  }
+  const activity = new Map()
+  for (const workspace of ctx.workspaceRegistry.list()) {
+    let latest = 0
+    for (const id of workspace.sessionIds ?? []) latest = Math.max(latest, sessionTime.get(String(id)) ?? 0)
+    if (latest === 0) {
+      const updated = Date.parse(workspace.updatedAt ?? '')
+      if (Number.isFinite(updated)) latest = updated
+    }
+    activity.set(String(workspace.id), latest)
+  }
+  return activity
+}
+
+/** Order workspaces by path, title, or latest session activity, then persist via insertBefore. */
+async function sortWorkspaceOrder(ctx, mode) {
+  const workspaces = ctx.workspaceRegistry.list()
+  const activity = mode === 'activity' ? await workspaceActivity(ctx) : undefined
+  const compare = (left, right) => {
+    if (mode === 'activity') {
+      const a = activity?.get(String(left.id)) ?? 0
+      const b = activity?.get(String(right.id)) ?? 0
+      if (a !== b) return b - a
+      return left.path.localeCompare(right.path)
+    }
+    if (mode === 'title') {
+      const a = (left.title ?? '').toLowerCase()
+      const b = (right.title ?? '').toLowerCase()
+      if (a !== b) return a < b ? -1 : 1
+    }
+    return left.path.localeCompare(right.path)
+  }
+  const ordered = [...workspaces].sort(compare)
+  let anchor
+  for (let index = ordered.length - 1; index >= 0; index -= 1) {
+    const id = ordered[index].id
+    await ctx.workspaceRegistry.insertBefore(id, anchor)
+    anchor = id
+  }
+  return ordered.map((workspace) => ({ id: String(workspace.id), path: workspace.path, title: workspace.title }))
+}
+
 /** Fold and persist one session's projection cache (fail-soft). */
 async function warmOneSession(ctx, id, settings) {
   const cache = typeof ctx.get === 'function' ? ctx.get('sessionProjectionCache') : undefined
@@ -1212,4 +1300,54 @@ export function apply(ctx, config) {
       }
     },
   }), `lmw-plugin: POST ${IMPORT_APPLY_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: WORKSPACE_STATUS_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'GET') {
+        sendMethodNotAllowed(res, 'GET')
+        return
+      }
+      try {
+        const workspaces = await collectWorkspaceStatus(ctx)
+        sendJson(res, 200, { ok: true, workspaces, generatedAt: new Date().toISOString() })
+      } catch (error) {
+        internalFailure(res, error, 'workspace status')
+      }
+    },
+  }), `lmw-plugin: GET ${WORKSPACE_STATUS_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: WORKSPACE_SORT_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res, 'POST')
+        return
+      }
+      if (!isJsonRequest(req)) {
+        sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: 'content-type must be application/json' } })
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: { code: 'bad-body', message: 'the request body was rejected' } })
+        return
+      }
+      const mode = body.value?.mode
+      if (mode !== 'path' && mode !== 'title' && mode !== 'activity') {
+        sendJson(res, 400, { ok: false, error: { code: 'unsupported-mode', message: 'mode must be path, title, or activity' } })
+        return
+      }
+      try {
+        const order = await sortWorkspaceOrder(ctx, mode)
+        sendJson(res, 200, { ok: true, mode, order })
+      } catch (error) {
+        internalFailure(res, error, 'workspace sort')
+      }
+    },
+  }), `lmw-plugin: POST ${WORKSPACE_SORT_PATH}`)
 }
