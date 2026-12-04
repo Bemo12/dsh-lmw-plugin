@@ -140,6 +140,7 @@ window.__ModuleLoader__.load({
         'sort.byName': 'By workspace name',
         'sort.byActivity': 'By session activity',
         'sort.applying': 'Reordering…',
+        'sort.manual': 'Manual (no auto sort)',
         'offline.workspace': 'Workspace directory is missing (its drive may be unplugged)',
         'offline.session': 'The workspace directory of this session is missing (its drive may be unplugged)',
         'offline.input': 'This workspace directory is missing, so input is disabled',
@@ -251,6 +252,7 @@ window.__ModuleLoader__.load({
         'sort.byName': '按工作区名',
         'sort.byActivity': '按会话活跃度',
         'sort.applying': '正在调整…',
+        'sort.manual': '手动（不自动排序）',
         'offline.workspace': '工作区目录不存在（可能所在磁盘已拔出）',
         'offline.session': '该会话所属工作区目录不存在（可能所在磁盘已拔出）',
         'offline.input': '该会话所属工作区目录不存在，无法输入',
@@ -1588,8 +1590,20 @@ window.__ModuleLoader__.load({
       h('path', { d: 'M3 4.5h10M3 8h7M3 11.5h4', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round' }),
     )
 
+    const SORT_STORAGE_KEY = 'lmw.workspaceSortMode'
+    const SORT_MODES = ['path', 'title', 'activity']
+
+    function readStoredSortMode() {
+      try {
+        const mode = window.localStorage.getItem(SORT_STORAGE_KEY)
+        return SORT_MODES.includes(mode) ? mode : null
+      } catch {
+        return null
+      }
+    }
+
     function createSortStore() {
-      let snapshot = { open: false, busy: false, error: null }
+      let snapshot = { open: false, busy: false, error: null, mode: readStoredSortMode() }
       const listeners = new Set()
       const publish = (patch) => {
         snapshot = { ...snapshot, ...patch }
@@ -1603,12 +1617,36 @@ window.__ModuleLoader__.load({
       }
       const apply = async (mode) => {
         if (snapshot.busy) return
+        if (mode === 'manual') {
+          try {
+            window.localStorage.removeItem(SORT_STORAGE_KEY)
+          } catch {
+            // A browser that refuses storage simply forgets the preference.
+          }
+          publish({ mode: null, open: false, error: null })
+          return
+        }
         publish({ busy: true, error: null })
         try {
           await requestJson('POST', 'workspaces/sort', { mode })
-          publish({ busy: false, open: false })
+          try {
+            window.localStorage.setItem(SORT_STORAGE_KEY, mode)
+          } catch {
+            // A browser that refuses storage simply forgets the preference.
+          }
+          publish({ busy: false, open: false, mode })
         } catch (error) {
           publish({ busy: false, error: messageOf(error) })
+        }
+      }
+      /** Re-apply the remembered mode at startup and after a page reload. */
+      const autoApply = async () => {
+        const mode = snapshot.mode
+        if (mode === null) return
+        try {
+          await requestJson('POST', 'workspaces/sort', { mode })
+        } catch (error) {
+          console.error('[lmw-plugin] applying the remembered workspace sort failed:', error)
         }
       }
       return {
@@ -1621,6 +1659,7 @@ window.__ModuleLoader__.load({
         close: () => publish({ open: false, error: null }),
         toggle: () => publish({ open: !snapshot.open, error: null }),
         apply,
+        autoApply,
       }
     }
 
@@ -1764,12 +1803,16 @@ window.__ModuleLoader__.load({
         }
       }, [snapshot.open, store])
       if (!snapshot.open) return null
-      const option = (mode, label) => h('button', {
-        type: 'button',
-        className: 'lmw-button lmw-sort-option',
-        disabled: snapshot.busy,
-        onClick: () => { void store.apply(mode) },
-      }, label)
+      const option = (mode, label) => {
+        const active = (snapshot.mode ?? 'manual') === mode
+        return h('button', {
+          type: 'button',
+          className: active ? 'lmw-button lmw-sort-option lmw-sort-active' : 'lmw-button lmw-sort-option',
+          disabled: snapshot.busy,
+          'aria-pressed': active ? 'true' : 'false',
+          onClick: () => { void store.apply(mode) },
+        }, label, active ? h('span', { className: 'lmw-sort-check', 'aria-hidden': 'true' }, '✓') : null)
+      }
       return h('div', {
         className: 'lmw-backdrop',
         onMouseDown: (event) => { if (event.target === event.currentTarget) store.close() },
@@ -1787,6 +1830,7 @@ window.__ModuleLoader__.load({
             option('path', tr('sort.byPath')),
             option('title', tr('sort.byName')),
             option('activity', tr('sort.byActivity')),
+            option('manual', tr('sort.manual')),
             snapshot.busy ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('sort.applying')) : null),
           h('div', { className: 'lmw-footbar' },
             h('button', { type: 'button', className: 'lmw-button', onClick: () => store.close() }, tr('dialog.close')))))
@@ -1942,6 +1986,8 @@ window.__ModuleLoader__.load({
       '.lmw-dialog-sm{width:min(440px,100%)}',
       '.lmw-sort-body{display:flex;flex-direction:column;gap:8px}',
       '.lmw-sort-option{justify-content:flex-start;width:100%}',
+      '.lmw-sort-active{color:var(--dsw-alias-brand-primary);border-color:color-mix(in srgb,var(--dsw-alias-brand-primary) 45%,var(--dsw-alias-border-l2))}',
+      '.lmw-sort-check{margin-left:auto;font-size:12px}',
       '[data-lmw-offline]{opacity:.45;filter:grayscale(1);cursor:not-allowed!important}',
       '[data-lmw-offline] *{cursor:not-allowed!important}',
       '[data-lmw-offline-composer]{opacity:.55;cursor:not-allowed!important}',
@@ -2007,6 +2053,8 @@ window.__ModuleLoader__.load({
           refreshSessions: refreshSessionList,
         })
         const sortStore = createSortStore()
+        // Re-apply the remembered arrangement at startup and after a page reload.
+        void sortStore.autoApply()
 
         ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
           name: 'sidebar.footer.action',
