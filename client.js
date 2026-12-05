@@ -1667,11 +1667,13 @@ window.__ModuleLoader__.load({
     function WorkspaceOfflineGuard(props) {
       const tr = makeT(props.translate ?? props.t)
       useEffect(() => {
+        document.body.setAttribute('data-lmw-guard', JSON.stringify({ mounted: true }))
         let statuses = { workspaces: {}, sessions: {} }
         let disposed = false
         let timer = 0
 
         const mark = () => {
+          try {
           for (const row of document.querySelectorAll('[data-row-key^="workspace:"]')) {
             const id = row.getAttribute('data-row-key').slice('workspace:'.length)
             const missing = statuses.workspaces[id] === true
@@ -1712,6 +1714,10 @@ window.__ModuleLoader__.load({
               composer.removeAttribute('aria-disabled')
             }
           }
+          } catch (error) {
+            console.error('[lmw-plugin] offline marking failed:', error)
+            document.body.setAttribute('data-lmw-guard', JSON.stringify({ markError: messageOf(error) }))
+          }
         }
 
         const schedule = () => {
@@ -1734,8 +1740,18 @@ window.__ModuleLoader__.load({
             if (!disposed) {
               statuses = { workspaces, sessions }
               mark()
+              document.body.setAttribute('data-lmw-guard', JSON.stringify({
+                loaded: true,
+                workspaces: Object.keys(workspaces).length,
+                missing: Object.values(workspaces).filter(Boolean).length,
+                rows: document.querySelectorAll('[data-row-key^="workspace:"]').length,
+                offline: document.querySelectorAll('[data-lmw-offline]').length,
+              }))
             }
           } catch (error) {
+            if (!disposed) {
+              document.body.setAttribute('data-lmw-guard', JSON.stringify({ loaded: false, error: messageOf(error) }))
+            }
             console.error('[lmw-plugin] workspace status failed:', error)
           }
         }
@@ -1755,15 +1771,25 @@ window.__ModuleLoader__.load({
 
         const observer = new MutationObserver(schedule)
         observer.observe(document.body, { childList: true, subtree: true })
-        const unsubscribe = workspaces.list.subscribe(() => {
-          schedule()
-          void load()
-        })
         document.addEventListener('click', blockRow, true)
         document.addEventListener('keydown', blockRow, true)
         for (const type of ['keydown', 'beforeinput', 'paste', 'drop']) document.addEventListener(type, blockInput, true)
         const interval = window.setInterval(() => { void load() }, 20000)
+        // Mark first: a broken optional subscription must never keep the guard
+        // from running at all.
         void load()
+        let unsubscribe = () => {}
+        try {
+          const list = workspaces?.list
+          if (list !== undefined && typeof list.subscribe === 'function') {
+            unsubscribe = list.subscribe(() => {
+              schedule()
+              void load()
+            }) ?? (() => {})
+          }
+        } catch (error) {
+          console.error('[lmw-plugin] workspace list subscription failed:', error)
+        }
 
         return () => {
           disposed = true
