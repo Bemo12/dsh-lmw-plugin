@@ -976,10 +976,44 @@ async function workspaceActivity(ctx) {
   return activity
 }
 
+/** Normalize a Workspace path for ancestry comparison. */
+function normalizedPath(path) {
+  return String(path ?? '').replace(/[\\/]+$/, '').toLowerCase()
+}
+
+/**
+ * Tree activity: a Workspace also inherits the newest activity of every
+ * registered descendant Workspace, so a parent group sorts by its whole tree.
+ * Processing deepest paths first makes each node's value final before it feeds
+ * its ancestors.
+ */
+function subtreeActivity(workspaces, own) {
+  const values = new Map()
+  for (const workspace of workspaces) values.set(String(workspace.id), own.get(String(workspace.id)) ?? 0)
+  const deepestFirst = [...workspaces].sort(
+    (left, right) => normalizedPath(right.path).length - normalizedPath(left.path).length,
+  )
+  for (const node of deepestFirst) {
+    const nodePath = normalizedPath(node.path)
+    const nodeValue = values.get(String(node.id)) ?? 0
+    for (const ancestor of workspaces) {
+      if (ancestor === node) continue
+      const ancestorPath = normalizedPath(ancestor.path)
+      if (ancestorPath.length === 0) continue
+      if (nodePath.startsWith(`${ancestorPath}\\`) || nodePath.startsWith(`${ancestorPath}/`)) {
+        const current = values.get(String(ancestor.id)) ?? 0
+        if (nodeValue > current) values.set(String(ancestor.id), nodeValue)
+      }
+    }
+  }
+  return values
+}
+
 /** Order workspaces by path, title, or latest session activity, then persist via insertBefore. */
 async function sortWorkspaceOrder(ctx, mode) {
   const workspaces = ctx.workspaceRegistry.list()
-  const activity = mode === 'activity' ? await workspaceActivity(ctx) : undefined
+  const ownActivity = mode === 'activity' ? await workspaceActivity(ctx) : undefined
+  const activity = mode === 'activity' ? subtreeActivity(workspaces, ownActivity) : undefined
   const compare = (left, right) => {
     if (mode === 'activity') {
       const a = activity?.get(String(left.id)) ?? 0
@@ -1006,6 +1040,7 @@ async function sortWorkspaceOrder(ctx, mode) {
     path: workspace.path,
     title: workspace.title,
     activity: activity?.get(String(workspace.id)) ?? 0,
+    ownActivity: ownActivity?.get(String(workspace.id)) ?? 0,
   }))
 }
 
