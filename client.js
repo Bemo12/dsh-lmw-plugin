@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'lmw'
-    const CLIENT_VERSION = '1.0.10'
+    const CLIENT_VERSION = '1.1.0'
     const ROUTE = 'lmw-plugin'
 
     /* ------------------------------------------------------------------ */
