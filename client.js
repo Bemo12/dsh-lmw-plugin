@@ -26,6 +26,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'lmw'
+    const CLIENT_VERSION = '1.0.6'
     const ROUTE = 'lmw-plugin'
 
     /* ------------------------------------------------------------------ */
@@ -1663,14 +1664,25 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Always-mounted guard: mark Workspaces whose directory vanished and block them. */
-    function WorkspaceOfflineGuard(props) {
-      const tr = makeT(props.translate ?? props.t)
-      useEffect(() => {
-        document.body.setAttribute('data-lmw-guard', JSON.stringify({ mounted: true }))
-        let statuses = { workspaces: {}, sessions: {} }
-        let disposed = false
-        let timer = 0
+    /** Offline styling owned by the guard itself, so it never depends on another entry. */
+    const OFFLINE_CSS = [
+      '[data-lmw-offline]{opacity:.45;filter:grayscale(1);cursor:not-allowed!important}',
+      '[data-lmw-offline] *{cursor:not-allowed!important}',
+      '[data-lmw-offline-composer]{opacity:.55;cursor:not-allowed!important}',
+    ].join('\n')
+
+    /** Plugin-lifetime guard: mark Workspaces whose directory vanished and block them. */
+    function startWorkspaceGuard(translate) {
+      const tr = makeT(translate)
+      document.body.setAttribute('data-lmw-guard', JSON.stringify({ mounted: true }))
+      document.documentElement.setAttribute('data-lmw-version', CLIENT_VERSION)
+      const style = document.createElement('style')
+      style.setAttribute('data-lmw-offline-style', '')
+      style.textContent = OFFLINE_CSS
+      document.head.appendChild(style)
+      let statuses = { workspaces: {}, sessions: {} }
+      let disposed = false
+      let timer = 0
 
         const mark = () => {
           try {
@@ -1775,26 +1787,11 @@ window.__ModuleLoader__.load({
         document.addEventListener('keydown', blockRow, true)
         for (const type of ['keydown', 'beforeinput', 'paste', 'drop']) document.addEventListener(type, blockInput, true)
         const interval = window.setInterval(() => { void load() }, 20000)
-        // Mark first: a broken optional subscription must never keep the guard
-        // from running at all.
         void load()
-        let unsubscribe = () => {}
-        try {
-          const list = workspaces?.list
-          if (list !== undefined && typeof list.subscribe === 'function') {
-            unsubscribe = list.subscribe(() => {
-              schedule()
-              void load()
-            }) ?? (() => {})
-          }
-        } catch (error) {
-          console.error('[lmw-plugin] workspace list subscription failed:', error)
-        }
 
         return () => {
           disposed = true
           observer.disconnect()
-          unsubscribe()
           window.clearInterval(interval)
           document.removeEventListener('click', blockRow, true)
           document.removeEventListener('keydown', blockRow, true)
@@ -1804,9 +1801,8 @@ window.__ModuleLoader__.load({
             row.removeAttribute('data-lmw-offline')
             row.removeAttribute('aria-disabled')
           }
+          style.remove()
         }
-      }, [workspaces, tr])
-      return null
     }
 
     function SortDialog(props) {
@@ -2120,13 +2116,7 @@ window.__ModuleLoader__.load({
           inject: () => ({ store: sortStore, translate: t }),
         }, SortDialog))
 
-        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name: 'shell.overlay',
-          id: 'lmw-workspace-offline',
-          order: 920,
-          locale: NS,
-          inject: () => ({ workspaces: ctx.workspaces, translate: t }),
-        }, WorkspaceOfflineGuard))
+        ctx.effect(() => startWorkspaceGuard(t), 'lmw: workspace offline guard')
 
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',
