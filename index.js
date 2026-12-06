@@ -949,7 +949,9 @@ async function workspaceActivity(ctx) {
   }
   const sessionTime = new Map()
   for (const snapshot of snapshots) {
-    const id = String(snapshot.header.id)
+    const rawId = snapshot?.header?.id
+    if (typeof rawId !== 'string') continue
+    const id = rawId
     let time = typeof snapshot.header.createdAt === 'number' ? snapshot.header.createdAt : 0
     const path = snapshot.location?.path
     if (typeof path === 'string') {
@@ -999,7 +1001,12 @@ async function sortWorkspaceOrder(ctx, mode) {
     await ctx.workspaceRegistry.insertBefore(id, anchor)
     anchor = id
   }
-  return ordered.map((workspace) => ({ id: String(workspace.id), path: workspace.path, title: workspace.title }))
+  return ordered.map((workspace) => ({
+    id: String(workspace.id),
+    path: workspace.path,
+    title: workspace.title,
+    activity: activity?.get(String(workspace.id)) ?? 0,
+  }))
 }
 
 /** Fold and persist one session's projection cache (fail-soft). */

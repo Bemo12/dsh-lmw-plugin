@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'lmw'
-    const CLIENT_VERSION = '1.0.6'
+    const CLIENT_VERSION = '1.0.7'
     const ROUTE = 'lmw-plugin'
 
     /* ------------------------------------------------------------------ */
@@ -1629,14 +1629,16 @@ window.__ModuleLoader__.load({
         }
         publish({ busy: true, error: null })
         try {
-          await requestJson('POST', 'workspaces/sort', { mode })
+          const result = await requestJson('POST', 'workspaces/sort', { mode })
           try {
             window.localStorage.setItem(SORT_STORAGE_KEY, mode)
           } catch {
             // A browser that refuses storage simply forgets the preference.
           }
           publish({ busy: false, open: false, mode })
+          document.body.setAttribute('data-lmw-sort', JSON.stringify({ mode, at: Date.now(), order: result?.order ?? [] }))
         } catch (error) {
+          document.body.setAttribute('data-lmw-sort', JSON.stringify({ mode, at: Date.now(), error: messageOf(error) }))
           publish({ busy: false, error: messageOf(error) })
         }
       }
@@ -1645,8 +1647,10 @@ window.__ModuleLoader__.load({
         const mode = snapshot.mode
         if (mode === null) return
         try {
-          await requestJson('POST', 'workspaces/sort', { mode })
+          const result = await requestJson('POST', 'workspaces/sort', { mode })
+          document.body.setAttribute('data-lmw-sort', JSON.stringify({ mode, auto: true, at: Date.now(), order: result?.order ?? [] }))
         } catch (error) {
+          document.body.setAttribute('data-lmw-sort', JSON.stringify({ mode, auto: true, at: Date.now(), error: messageOf(error) }))
           console.error('[lmw-plugin] applying the remembered workspace sort failed:', error)
         }
       }
@@ -2075,8 +2079,17 @@ window.__ModuleLoader__.load({
           refreshSessions: refreshSessionList,
         })
         const sortStore = createSortStore()
-        // Re-apply the remembered arrangement at startup and after a page reload.
+        // Re-apply the remembered arrangement at startup and after a page reload;
+        // the route can still be starting when the client loads, so retry.
         void sortStore.autoApply()
+        ctx.effect(() => {
+          const timers = [3000, 10000].map((delay) => window.setTimeout(() => {
+            void sortStore.autoApply()
+          }, delay))
+          return () => {
+            for (const timer of timers) window.clearTimeout(timer)
+          }
+        }, 'lmw: workspace sort retries')
 
         ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
           name: 'sidebar.footer.action',
