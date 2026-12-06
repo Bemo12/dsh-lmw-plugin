@@ -939,24 +939,26 @@ async function collectWorkspaceStatus(ctx) {
   return rows
 }
 
-/** Cache of a session's last event time, keyed by id and file revision. */
+/** Cache of a session's conversation time, keyed by id and file revision. */
 const SESSION_ACTIVITY_CACHE = new Map()
+/** Largest log window scanned for the latest user message. */
+const SESSION_ACTIVITY_SCAN_BYTES = 16 * 1024 * 1024
 
 /**
- * Read the last event time of a Session log instead of its file mtime: a copied
- * or imported log keeps a recent mtime while its conversation is old. Reads the
- * log tail, finds the last complete zstd frame, and returns its last event time.
- * Falls back to the header's createdAt when the log cannot be read.
+ * The time of a Session's latest conversation activity: its last `user/message`
+ * event, which is the prompt/steer time DSH sorts by. A copied log's mtime and
+ * later housekeeping events (`session/end-seed`, `session/title`) are ignored.
+ * Falls back to the log's last event time, then to `undefined`.
  */
-async function sessionLastEventTime(file, size) {
+async function sessionLastUserMessageTime(file, size) {
   if (size === 0) return undefined
-  const cap = 2 * 1024 * 1024
-  const offset = Math.max(0, size - cap)
+  const length = Math.min(size, SESSION_ACTIVITY_SCAN_BYTES)
+  const offset = Math.max(0, size - length)
   let buffer
   try {
     const handle = await open(file, 'r')
     try {
-      buffer = Buffer.alloc(Math.min(size, cap))
+      buffer = Buffer.alloc(length)
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset)
       buffer = buffer.subarray(0, bytesRead)
     } finally {
@@ -965,32 +967,37 @@ async function sessionLastEventTime(file, size) {
   } catch {
     return undefined
   }
-  const lastTimeOf = (text) => {
+  const latestOf = (text, onlyUser) => {
     const lines = text.split('\n')
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       const line = lines[index].trim()
       if (line.length === 0) continue
       try {
         const row = JSON.parse(line)
-        if (typeof row?.time === 'number') return row.time
+        if (typeof row?.time !== 'number') continue
+        if (!onlyUser || row.type === 'user/message') return row.time
       } catch {
         // A torn or non-JSON line is skipped.
       }
     }
     return undefined
   }
-  if (!file.endsWith('.zstd')) return lastTimeOf(buffer.toString('utf8'))
+  if (!file.endsWith('.zstd')) {
+    const text = buffer.toString('utf8')
+    return latestOf(text, true) ?? latestOf(text, false)
+  }
   const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+  let fallback
   let index = buffer.lastIndexOf(magic)
   while (index !== -1) {
     try {
       const scan = scanZstdFrameRanges(buffer.subarray(index))
-      const last = scan.frames[scan.frames.length - 1]
-      if (scan.tornStart === undefined && last !== undefined && last.end === buffer.length - index) {
-        const time = lastTimeOf(
-          zstdDecompressSync(buffer.subarray(index + last.start, index + last.end)).toString('utf8'),
-        )
-        if (time !== undefined) return time
+      const first = scan.frames[0]
+      if (first !== undefined && first.start === 0) {
+        const text = zstdDecompressSync(buffer.subarray(index, index + first.end)).toString('utf8')
+        const userTime = latestOf(text, true)
+        if (userTime !== undefined) return userTime
+        if (fallback === undefined) fallback = latestOf(text, false)
       }
     } catch {
       // Not a real frame start; keep looking further back.
@@ -998,7 +1005,7 @@ async function sessionLastEventTime(file, size) {
     if (index === 0) break
     index = buffer.lastIndexOf(magic, index - 1)
   }
-  return undefined
+  return fallback
 }
 
 /** Latest Session-log activity per Workspace, used by the activity sort. */
@@ -1031,7 +1038,7 @@ async function workspaceActivity(ctx) {
       sessionTime.set(rawId, cached.time)
       continue
     }
-    const parsed = info === undefined ? undefined : await sessionLastEventTime(path, info.size)
+    const parsed = info === undefined ? undefined : await sessionLastUserMessageTime(path, info.size)
     const time = parsed ?? info?.mtimeMs ?? createdAt
     if (SESSION_ACTIVITY_CACHE.size >= 5000) SESSION_ACTIVITY_CACHE.clear()
     SESSION_ACTIVITY_CACHE.set(rawId, { key, time })
