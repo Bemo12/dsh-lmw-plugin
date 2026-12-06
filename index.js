@@ -939,6 +939,68 @@ async function collectWorkspaceStatus(ctx) {
   return rows
 }
 
+/** Cache of a session's last event time, keyed by id and file revision. */
+const SESSION_ACTIVITY_CACHE = new Map()
+
+/**
+ * Read the last event time of a Session log instead of its file mtime: a copied
+ * or imported log keeps a recent mtime while its conversation is old. Reads the
+ * log tail, finds the last complete zstd frame, and returns its last event time.
+ * Falls back to the header's createdAt when the log cannot be read.
+ */
+async function sessionLastEventTime(file, size) {
+  if (size === 0) return undefined
+  const cap = 2 * 1024 * 1024
+  const offset = Math.max(0, size - cap)
+  let buffer
+  try {
+    const handle = await open(file, 'r')
+    try {
+      buffer = Buffer.alloc(Math.min(size, cap))
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset)
+      buffer = buffer.subarray(0, bytesRead)
+    } finally {
+      await handle.close()
+    }
+  } catch {
+    return undefined
+  }
+  const lastTimeOf = (text) => {
+    const lines = text.split('\n')
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const line = lines[index].trim()
+      if (line.length === 0) continue
+      try {
+        const row = JSON.parse(line)
+        if (typeof row?.time === 'number') return row.time
+      } catch {
+        // A torn or non-JSON line is skipped.
+      }
+    }
+    return undefined
+  }
+  if (!file.endsWith('.zstd')) return lastTimeOf(buffer.toString('utf8'))
+  const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+  let index = buffer.lastIndexOf(magic)
+  while (index !== -1) {
+    try {
+      const scan = scanZstdFrameRanges(buffer.subarray(index))
+      const last = scan.frames[scan.frames.length - 1]
+      if (scan.tornStart === undefined && last !== undefined && last.end === buffer.length - index) {
+        const time = lastTimeOf(
+          zstdDecompressSync(buffer.subarray(index + last.start, index + last.end)).toString('utf8'),
+        )
+        if (time !== undefined) return time
+      }
+    } catch {
+      // Not a real frame start; keep looking further back.
+    }
+    if (index === 0) break
+    index = buffer.lastIndexOf(magic, index - 1)
+  }
+  return undefined
+}
+
 /** Latest Session-log activity per Workspace, used by the activity sort. */
 async function workspaceActivity(ctx) {
   let snapshots = []
@@ -951,17 +1013,29 @@ async function workspaceActivity(ctx) {
   for (const snapshot of snapshots) {
     const rawId = snapshot?.header?.id
     if (typeof rawId !== 'string') continue
-    const id = rawId
-    let time = typeof snapshot.header.createdAt === 'number' ? snapshot.header.createdAt : 0
+    const createdAt = typeof snapshot.header.createdAt === 'number' ? snapshot.header.createdAt : 0
     const path = snapshot.location?.path
-    if (typeof path === 'string') {
-      try {
-        time = Math.max(time, (await stat(path)).mtimeMs)
-      } catch {
-        // A missing log keeps its header time.
-      }
+    if (typeof path !== 'string') {
+      sessionTime.set(rawId, createdAt)
+      continue
     }
-    sessionTime.set(id, time)
+    let info
+    try {
+      info = await stat(path)
+    } catch {
+      info = undefined
+    }
+    const key = `${info?.size ?? 0}:${info?.mtimeMs ?? 0}:${createdAt}`
+    const cached = SESSION_ACTIVITY_CACHE.get(rawId)
+    if (cached !== undefined && cached.key === key) {
+      sessionTime.set(rawId, cached.time)
+      continue
+    }
+    const parsed = info === undefined ? undefined : await sessionLastEventTime(path, info.size)
+    const time = parsed ?? info?.mtimeMs ?? createdAt
+    if (SESSION_ACTIVITY_CACHE.size >= 5000) SESSION_ACTIVITY_CACHE.clear()
+    SESSION_ACTIVITY_CACHE.set(rawId, { key, time })
+    sessionTime.set(rawId, time)
   }
   const activity = new Map()
   for (const workspace of ctx.workspaceRegistry.list()) {
