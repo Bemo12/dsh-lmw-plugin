@@ -2033,8 +2033,28 @@ window.__ModuleLoader__.load({
     }
 
     /** Watch which Session is current and keep the tab list in step. */
-    function startTabsSync(store) {
+    function startTabsSync(store, sessions) {
       let timer = 0
+      let listTimer = 0
+      const dumpList = () => {
+        try {
+          const snapshot = sessions?.list?.getSnapshot?.()
+          const byId = snapshot?.byId ?? {}
+          const items = Object.keys(byId).map((id) => {
+            const item = byId[id] ?? {}
+            const title = item.title?.title ?? item.title ?? item.displayTitle ?? null
+            return {
+              id,
+              updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : null,
+              createdAt: typeof item.createdAt === 'number' ? item.createdAt : null,
+              title,
+            }
+          }).sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0)).slice(0, 40)
+          document.body.setAttribute('data-lmw-sessions', JSON.stringify({ at: Date.now(), items }))
+        } catch (error) {
+          document.body.setAttribute('data-lmw-sessions', JSON.stringify({ at: Date.now(), error: String(error) }))
+        }
+      }
       const currentId = () => {
         const row = document.querySelector('[data-row-key^="session:"][aria-selected="true"]')
         const id = row?.getAttribute('data-row-key')?.slice('session:'.length)
@@ -2060,10 +2080,13 @@ window.__ModuleLoader__.load({
       const observer = new MutationObserver(schedule)
       observer.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['aria-selected'] })
       const initial = window.setTimeout(schedule, 600)
+      listTimer = window.setInterval(dumpList, 5000)
+      dumpList()
       return () => {
         document.removeEventListener('click', onSessionClick, true)
         observer.disconnect()
         window.clearTimeout(initial)
+        window.clearInterval(listTimer)
         if (timer !== 0) window.clearTimeout(timer)
       }
     }
@@ -2457,7 +2480,7 @@ window.__ModuleLoader__.load({
           openSession: (id) => { ctx.uiWorkspace?.openSession?.(id) },
           startSession: () => { ctx.uiWorkspace?.startSession?.() },
         })
-        ctx.effect(() => startTabsSync(tabsStore), 'lmw: session tabs sync')
+        ctx.effect(() => startTabsSync(tabsStore, ctx.sessions), 'lmw: session tabs sync')
         ctx.effect(() => {
           const timer = window.setTimeout(() => { void tabsStore.restore() }, 700)
           return () => window.clearTimeout(timer)
