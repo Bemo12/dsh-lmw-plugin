@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'lmw'
-    const CLIENT_VERSION = '1.2.0'
+    const CLIENT_VERSION = '1.2.1'
     const ROUTE = 'lmw-plugin'
 
     /* ------------------------------------------------------------------ */
@@ -2067,6 +2067,15 @@ window.__ModuleLoader__.load({
       const tr = makeT(props.translate ?? props.t)
       const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot)
       const offlineSnapshot = useSyncExternalStore(offline.subscribe, offline.getSnapshot)
+      useEffect(() => {
+        const leading = document.querySelector('[data-conversation-header-leading]')
+        const header = leading === null ? null : leading.closest('header')
+        if (header === null) return undefined
+        header.toggleAttribute('data-lmw-tabs-row', snapshot.tabs.length > 0)
+        return () => {
+          header.removeAttribute('data-lmw-tabs-row')
+        }
+      }, [snapshot.tabs.length])
       if (snapshot.tabs.length === 0) return null
       return h('div', { className: 'lmw-tabs', role: 'tablist' },
         snapshot.tabs.map((tab) => {
@@ -2257,11 +2266,13 @@ window.__ModuleLoader__.load({
       '.lmw-menu-row:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2))}',
       '.lmw-menu-glyph{display:inline-flex;flex:none;color:var(--dsw-alias-label-secondary)}',
       '.lmw-menu-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-      '.lmw-tabs{display:flex;align-items:center;gap:2px;height:30px;max-width:min(42vw,520px);min-width:0;overflow-x:auto;overflow-y:hidden;-webkit-app-region:no-drag}',
-      '.lmw-tab{display:flex;align-items:center;flex:none;max-width:190px;height:24px;border:0.5px solid transparent;border-radius:6px;color:var(--dsw-alias-label-secondary);font-size:12px}',
+      '.lmw-tabs{display:flex;align-items:center;gap:2px;height:30px;width:100%;max-width:none;min-width:0;overflow-x:auto;overflow-y:hidden;-webkit-app-region:no-drag}',
+      'header[data-lmw-tabs-row]{display:flex!important;flex-direction:column;gap:6px;padding-bottom:8px}',
+      'header[data-lmw-tabs-row]>*{width:100%;min-width:0}',
+      '.lmw-tab{display:flex;align-items:center;flex:none;max-width:200px;height:24px;border:0.5px solid transparent;border-radius:6px;color:var(--dsw-alias-label-secondary);font-size:12px}',
       '.lmw-tab-active{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}',
       '.lmw-tab-offline{opacity:.45;filter:grayscale(1)}',
-      '.lmw-tab-label{min-width:0;max-width:150px;height:100%;padding:0 6px;border:0;background:transparent;color:inherit;font:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}',
+      '.lmw-tab-label{min-width:0;max-width:170px;height:100%;padding:0 6px;border:0;background:transparent;color:inherit;font:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}',
       '.lmw-tab-label:disabled{cursor:not-allowed}',
       '.lmw-tab-close{height:100%;padding:0 5px;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:.65}',
       '.lmw-tab-close:hover{opacity:1}',
