@@ -1112,10 +1112,21 @@ async function sortWorkspaceOrder(ctx, mode) {
     return left.path.localeCompare(right.path)
   }
   const ordered = [...workspaces].sort(compare)
+  // Move through the official controller so its follow stream publishes the
+  // `order` increment; mutating the registry directly leaves open Clients on
+  // their stale display order until they reload.
+  const controller = typeof ctx.get === 'function' ? ctx.get('workspaceController') : undefined
   let anchor
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     const id = ordered[index].id
-    await ctx.workspaceRegistry.insertBefore(id, anchor)
+    if (controller !== undefined && typeof controller.insertBefore === 'function') {
+      await controller.insertBefore({
+        workspaceId: id,
+        ...anchor === undefined ? {} : { beforeWorkspaceId: anchor },
+      })
+    } else {
+      await ctx.workspaceRegistry.insertBefore(id, anchor)
+    }
     anchor = id
   }
   return ordered.map((workspace) => ({
