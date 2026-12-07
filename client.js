@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'lmw'
-    const CLIENT_VERSION = '1.3.0'
+    const CLIENT_VERSION = '1.3.1'
     const ROUTE = 'lmw-plugin'
 
     /* ------------------------------------------------------------------ */
@@ -2122,33 +2122,13 @@ window.__ModuleLoader__.load({
     }
 
     /* ------------------------------------------------------------------ */
-    /* Balance badge                                                       */
+    /* Balance pill (composer statistics row)                              */
     /* ------------------------------------------------------------------ */
 
-    const USAGE_POS_KEY = 'lmw.usagePosition'
     const USAGE_REFRESH_MS = 180000
 
-    function readUsagePosition() {
-      try {
-        const raw = JSON.parse(window.localStorage.getItem(USAGE_POS_KEY) ?? 'null')
-        if (raw && typeof raw.left === 'number' && typeof raw.top === 'number') return { left: raw.left, top: raw.top }
-      } catch {
-        // A corrupt stored position falls back to the default corner.
-      }
-      return null
-    }
-
-    function clampUsagePosition(position) {
-      const maxLeft = Math.max(8, window.innerWidth - 210)
-      const maxTop = Math.max(8, window.innerHeight - 70)
-      return {
-        left: Math.min(Math.max(8, position.left), maxLeft),
-        top: Math.min(Math.max(8, position.top), maxTop),
-      }
-    }
-
     function createUsageStore() {
-      let snapshot = { open: false, loading: false, signedIn: false, balance: null, links: null, error: null, updatedAt: 0 }
+      let snapshot = { loading: false, signedIn: false, balance: null, links: null, error: null, updatedAt: 0 }
       const listeners = new Set()
       const publish = (patch) => {
         snapshot = { ...snapshot, ...patch }
@@ -2176,118 +2156,52 @@ window.__ModuleLoader__.load({
           publish({ loading: false, error: messageOf(error) })
         }
       }
-      const toggle = () => {
-        const open = !snapshot.open
-        publish({ open })
-        if (open) void refresh()
-      }
       return {
         getSnapshot: () => snapshot,
         subscribe: (listener) => {
           listeners.add(listener)
           return () => listeners.delete(listener)
         },
-        toggle,
         refresh,
       }
     }
 
-    function formatWallet(wallets) {
-      if (!Array.isArray(wallets) || wallets.length === 0) return null
-      const wallet = wallets[0]
-      const symbol = wallet.currency === 'USD' ? '$' : '¥'
-      return `${symbol}${wallet.balance}`
+    /** Two decimals for every money reading; a non-numeric value stays as given. */
+    function formatMoney(wallet) {
+      if (wallet === undefined || wallet === null) return null
+      const value = Number(wallet.balance)
+      const amount = Number.isFinite(value) ? value.toFixed(2) : String(wallet.balance)
+      return `${wallet.currency === 'USD' ? '$' : '¥'}${amount}`
     }
 
-    function UsageBadge(props) {
+    function BalancePill(props) {
       const { store } = props
       const tr = makeT(props.translate ?? props.t)
       const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot)
-      const [position, setPosition] = useState(() => clampUsagePosition(
-        readUsagePosition() ?? { left: window.innerWidth - 220, top: window.innerHeight - 96 },
-      ))
-      const drag = useRef(null)
-      const positionRef = useRef(position)
-      positionRef.current = position
-
-      useEffect(() => {
-        const onResize = () => setPosition((current) => clampUsagePosition(current))
-        window.addEventListener('resize', onResize)
-        return () => window.removeEventListener('resize', onResize)
-      }, [])
-
-      const onPointerDown = (event) => {
-        if (event.button !== 0) return
-        drag.current = { startX: event.clientX, startY: event.clientY, left: position.left, top: position.top, moved: false }
-        const onMove = (moveEvent) => {
-          const current = drag.current
-          if (current === null) return
-          const dx = moveEvent.clientX - current.startX
-          const dy = moveEvent.clientY - current.startY
-          if (Math.abs(dx) + Math.abs(dy) > 3) current.moved = true
-          setPosition(clampUsagePosition({ left: current.left + dx, top: current.top + dy }))
-        }
-        const onUp = () => {
-          const current = drag.current
-          drag.current = null
-          window.removeEventListener('pointermove', onMove)
-          window.removeEventListener('pointerup', onUp)
-          try {
-            window.localStorage.setItem(USAGE_POS_KEY, JSON.stringify(positionRef.current))
-          } catch {
-            // A refused write only loses the saved position.
-          }
-          if (current !== null && !current.moved) store.toggle()
-        }
-        window.addEventListener('pointermove', onMove)
-        window.addEventListener('pointerup', onUp)
-      }
-
       const ready = snapshot.balance?.status === 'ready' ? snapshot.balance : null
-      const walletText = ready === null ? null : formatWallet(ready.value)
-      const bonusText = ready === null ? null : formatWallet(ready.bonusWallets)
-      const label = walletText ?? (snapshot.signedIn ? '—' : tr('usage.signedOut'))
+      const primary = ready === null ? undefined : ready.value[0]
+      const bonus = ready === null ? undefined : ready.bonusWallets[0]
+      const amount = formatMoney(primary)
+      const label = snapshot.signedIn ? (amount ?? '—') : tr('usage.signedOut')
       const usageUrl = snapshot.links?.usageUrl
-
-      return h('div', {
-        className: snapshot.open ? 'lmw-usage lmw-usage-open' : 'lmw-usage',
-        style: { left: `${position.left}px`, top: `${position.top}px` },
-        onPointerDown,
-      },
-        h('div', { className: 'lmw-usage-pill' },
-          h('span', { className: 'lmw-usage-dot', 'aria-hidden': 'true' }),
-          h('span', { className: 'lmw-usage-amount' }, label),
-          snapshot.loading ? h('span', { className: 'lmw-usage-loading' }, '…') : null),
-        snapshot.open ? h('div', { className: 'lmw-usage-body' },
-          snapshot.error !== null ? h('div', { className: 'lmw-usage-error' }, snapshot.error) : null,
-          h('div', { className: 'lmw-usage-row' },
-            h('span', { className: 'lmw-usage-label' }, tr('usage.balance')),
-            h('span', { className: 'lmw-usage-value' }, walletText ?? '—')),
-          bonusText !== null
-            ? h('div', { className: 'lmw-usage-row' },
-              h('span', { className: 'lmw-usage-label' }, tr('usage.bonus')),
-              h('span', { className: 'lmw-usage-value' }, bonusText))
-            : null,
-          usageUrl !== undefined && usageUrl !== null
-            ? h('a', {
-              className: 'lmw-usage-link',
-              href: usageUrl,
-              target: '_blank',
-              rel: 'noreferrer',
-              onPointerDown: (event) => event.stopPropagation(),
-            }, tr('usage.view'))
-            : null,
-          h('div', { className: 'lmw-usage-row lmw-usage-meta' },
-            h('span', null, tr('usage.updated', {
-              time: snapshot.updatedAt > 0 ? new Date(snapshot.updatedAt).toLocaleTimeString() : '—',
-            })),
-            h('button', {
-              type: 'button',
-              className: 'lmw-usage-refresh',
-              onPointerDown: (event) => event.stopPropagation(),
-              onClick: () => { void store.refresh() },
-            }, tr('usage.refresh'))))
-          : null)
+      const titleParts = [snapshot.signedIn ? tr('usage.balance') : tr('usage.signedOut')]
+      if (bonus !== undefined) titleParts.push(`${tr('usage.bonus')} ${formatMoney(bonus)}`)
+      if (snapshot.signedIn && typeof usageUrl === 'string' && usageUrl.length > 0) titleParts.push(tr('usage.view'))
+      const title = titleParts.join(' · ')
+      const children = [
+        h('span', { className: 'lmw-balance-label' }, tr('usage.balance')),
+        h('span', { className: 'lmw-balance-amount' }, label),
+      ]
+      if (snapshot.signedIn && typeof usageUrl === 'string' && usageUrl.length > 0) {
+        return h('a', {
+          className: 'lmw-balance lmw-balance-link',
+          href: usageUrl,
+          target: '_blank',
+          rel: 'noreferrer',
+          title,
+        }, ...children)
+      }
+      return h('span', { className: 'lmw-balance', title }, ...children)
     }
 
     /* ------------------------------------------------------------------ */
@@ -2457,21 +2371,11 @@ window.__ModuleLoader__.load({
       '.lmw-tab-label:disabled{cursor:not-allowed}',
       '.lmw-tab-close{height:100%;padding:0 5px;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:.65}',
       '.lmw-tab-close:hover{opacity:1}',
-      '.lmw-usage{position:fixed;z-index:1200;display:flex;flex-direction:column;gap:6px;min-width:150px;max-width:240px;padding:8px 10px;border:0.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-overlay);box-shadow:0 8px 24px rgba(0,0,0,.18);color:var(--dsw-alias-label-primary);font-size:12px;line-height:17px;cursor:grab;pointer-events:auto;user-select:none}',
-      '.lmw-usage-open{cursor:default}',
-      '.lmw-usage-pill{display:flex;align-items:center;gap:6px;cursor:inherit}',
-      '.lmw-usage-dot{width:8px;height:8px;border-radius:50%;background:var(--dsw-alias-state-success-primary);flex:none}',
-      '.lmw-usage-amount{flex:1;min-width:0;font-weight:600;font-size:13px}',
-      '.lmw-usage-loading{opacity:.6}',
-      '.lmw-usage-body{display:flex;flex-direction:column;gap:4px;border-top:0.5px solid var(--dsw-alias-border-l1);padding-top:6px}',
-      '.lmw-usage-row{display:flex;align-items:center;justify-content:space-between;gap:10px}',
-      '.lmw-usage-label{color:var(--dsw-alias-label-secondary)}',
-      '.lmw-usage-value{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}',
-      '.lmw-usage-link{color:var(--dsw-alias-brand-primary);text-decoration:none}',
-      '.lmw-usage-link:hover{text-decoration:underline}',
-      '.lmw-usage-error{color:var(--dsw-alias-state-error-primary);overflow-wrap:anywhere}',
-      '.lmw-usage-meta{font-size:11px;color:var(--dsw-alias-label-secondary)}',
-      '.lmw-usage-refresh{border:0;background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;cursor:pointer;padding:0}',
+      '.lmw-balance{display:inline-flex;align-items:center;gap:4px;min-height:20px;padding:0 8px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:20px;text-decoration:none;cursor:default}',
+      '.lmw-balance-link{cursor:pointer}',
+      '.lmw-balance-link:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2));color:var(--dsw-alias-label-primary)}',
+      '.lmw-balance-label{color:inherit;opacity:.8}',
+      '.lmw-balance-amount{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--dsw-alias-label-primary)}',
       '[data-lmw-offline]{opacity:.45;filter:grayscale(1);cursor:not-allowed!important}',
       '[data-lmw-offline] *{cursor:not-allowed!important}',
       '[data-lmw-offline-composer]{opacity:.55;cursor:not-allowed!important}',
@@ -2629,13 +2533,13 @@ window.__ModuleLoader__.load({
           const timer = window.setInterval(() => { void usageStore.refresh() }, USAGE_REFRESH_MS)
           return () => window.clearInterval(timer)
         }, 'lmw: balance refresh')
-        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name: 'shell.overlay',
-          id: 'lmw-usage',
-          order: 930,
+        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+          name: 'conversation.composer.dock',
+          id: 'lmw-balance',
+          order: 0.5,
           locale: NS,
           inject: () => ({ store: usageStore, translate: t }),
-        }, UsageBadge))
+        }, BalancePill))
 
         store.boot().catch((error) => {
           console.error('[lmw-plugin] startup scan failed:', error)
