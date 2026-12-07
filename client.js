@@ -136,7 +136,7 @@ window.__ModuleLoader__.load({
         'import.count': '{n} sessions',
         'sort.footer': 'Sort workspaces',
         'sort.title': 'Sort workspaces',
-        'sort.hint': 'Reorders the sidebar groups; the order is saved for this profile.',
+        'sort.hint': 'Reorders the sidebar groups when DSH starts or the page reloads; the order is saved for this profile.',
         'sort.byPath': 'By path name',
         'sort.byName': 'By workspace name',
         'sort.byActivity': 'By session activity',
@@ -257,7 +257,7 @@ window.__ModuleLoader__.load({
         'import.count': '{n} 个会话',
         'sort.footer': '工作区排序',
         'sort.title': '工作区排序',
-        'sort.hint': '调整侧栏工作区分组的顺序，顺序会保存到当前 profile。',
+        'sort.hint': '在 DSH 启动或重新加载页面时应用；顺序会保存到当前 profile。',
         'sort.byPath': '按路径名',
         'sort.byName': '按工作区名',
         'sort.byActivity': '按会话活跃度',
@@ -1617,8 +1617,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function createSortStore(options = {}) {
-      const applyRemote = options.applyRemote
+    function createSortStore() {
       let snapshot = { open: false, busy: false, error: null, mode: readStoredSortMode() }
       const listeners = new Set()
       const publish = (patch) => {
@@ -1644,8 +1643,7 @@ window.__ModuleLoader__.load({
         }
         publish({ busy: true, error: null })
         try {
-          const result = await requestJson('POST', 'workspaces/sort', { mode, apply: applyRemote === undefined })
-          if (applyRemote !== undefined && Array.isArray(result?.order)) await applyRemote(result.order)
+          const result = await requestJson('POST', 'workspaces/sort', { mode })
           try {
             window.localStorage.setItem(SORT_STORAGE_KEY, mode)
           } catch {
@@ -1663,8 +1661,7 @@ window.__ModuleLoader__.load({
         const mode = snapshot.mode
         if (mode === null) return
         try {
-          const result = await requestJson('POST', 'workspaces/sort', { mode, apply: applyRemote === undefined })
-          if (applyRemote !== undefined && Array.isArray(result?.order)) await applyRemote(result.order)
+          const result = await requestJson('POST', 'workspaces/sort', { mode })
           document.body.setAttribute('data-lmw-sort', JSON.stringify({ mode, auto: true, at: Date.now(), order: result?.order ?? [] }))
         } catch (error) {
           document.body.setAttribute('data-lmw-sort', JSON.stringify({ mode, auto: true, at: Date.now(), error: messageOf(error) }))
@@ -2466,25 +2463,7 @@ window.__ModuleLoader__.load({
           },
           refreshSessions: refreshSessionList,
         })
-        let remoteWorkspace
-        try {
-          const remote = typeof ctx.get === 'function' ? ctx.get('remote') : undefined
-          remoteWorkspace = remote?.workspace
-        } catch (error) {
-          remoteWorkspace = undefined
-          console.error('[lmw-plugin] reading the remote workspace namespace failed:', error)
-        }
-        const applyRemote = remoteWorkspace !== undefined && typeof remoteWorkspace.insertBefore === 'function'
-          ? async (order) => {
-            for (let index = order.length - 1; index >= 0; index -= 1) {
-              const before = order[index + 1]
-              await remoteWorkspace.insertBefore(before === undefined
-                ? { workspaceId: order[index].id }
-                : { workspaceId: order[index].id, beforeWorkspaceId: before.id })
-            }
-          }
-          : undefined
-        const sortStore = createSortStore({ applyRemote })
+        const sortStore = createSortStore()
         // Re-apply the remembered arrangement at startup and after a page reload;
         // the route can still be starting when the client loads, so retry.
         void sortStore.autoApply()
