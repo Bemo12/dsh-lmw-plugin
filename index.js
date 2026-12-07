@@ -37,6 +37,7 @@ const IMPORT_SCAN_PATH = '/lmw-plugin/import/scan'
 const IMPORT_APPLY_PATH = '/lmw-plugin/import/apply'
 const WORKSPACE_STATUS_PATH = '/lmw-plugin/workspaces/status'
 const WORKSPACE_SORT_PATH = '/lmw-plugin/workspaces/sort'
+const TITLES_PATH = '/lmw-plugin/titles'
 const MAX_BODY_BYTES = 64 * 1024
 /** One canonical DSH generation filename: `session.v4.jsonl.zstd` (or plain JSONL). */
 const SESSION_FILE_NAME = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/
@@ -1473,4 +1474,44 @@ export function apply(ctx, config) {
       }
     },
   }), `lmw-plugin: POST ${WORKSPACE_SORT_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: TITLES_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res, 'POST')
+        return
+      }
+      if (!isJsonRequest(req)) {
+        sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: 'content-type must be application/json' } })
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: { code: 'bad-body', message: 'the request body was rejected' } })
+        return
+      }
+      const ids = Array.isArray(body.value?.ids)
+        ? body.value.ids.filter((id) => typeof id === 'string' && id.length > 0).slice(0, 40)
+        : []
+      if (ids.length === 0) {
+        sendJson(res, 200, { ok: true, titles: {} })
+        return
+      }
+      try {
+        const titles = {}
+        const observations = await ctx.sessionQuery.readTitleSnapshots(ids)
+        for (const observation of observations ?? []) {
+          if (observation?.status !== 'fulfilled') continue
+          const title = observation.value?.title?.title
+          if (typeof title === 'string' && title.length > 0) titles[observation.sessionId] = title
+        }
+        sendJson(res, 200, { ok: true, titles })
+      } catch (error) {
+        internalFailure(res, error, 'title read')
+      }
+    },
+  }), `lmw-plugin: POST ${TITLES_PATH}`)
 }

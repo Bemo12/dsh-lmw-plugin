@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'lmw'
-    const CLIENT_VERSION = '1.1.1'
+    const CLIENT_VERSION = '1.2.0'
     const ROUTE = 'lmw-plugin'
 
     /* ------------------------------------------------------------------ */
@@ -142,6 +142,9 @@ window.__ModuleLoader__.load({
         'sort.byActivity': 'By session activity',
         'sort.applying': 'Reordering…',
         'sort.manual': 'Manual (no auto sort)',
+        'tabs.untitled': 'Session',
+        'tabs.close': 'Close tab',
+        'tabs.offline': 'Workspace directory is missing; this tab cannot be opened',
         'offline.workspace': 'Workspace directory is missing (its drive may be unplugged)',
         'offline.session': 'The workspace directory of this session is missing (its drive may be unplugged)',
         'offline.input': 'This workspace directory is missing, so input is disabled',
@@ -254,6 +257,9 @@ window.__ModuleLoader__.load({
         'sort.byActivity': '按会话活跃度',
         'sort.applying': '正在调整…',
         'sort.manual': '手动（不自动排序）',
+        'tabs.untitled': '会话',
+        'tabs.close': '关闭标签页',
+        'tabs.offline': '工作区目录不存在，无法打开该标签页',
         'offline.workspace': '工作区目录不存在（可能所在磁盘已拔出）',
         'offline.session': '该会话所属工作区目录不存在（可能所在磁盘已拔出）',
         'offline.input': '该会话所属工作区目录不存在，无法输入',
@@ -1671,6 +1677,30 @@ window.__ModuleLoader__.load({
       '[data-lmw-offline-composer]{opacity:.55;cursor:not-allowed!important}',
     ].join('\n')
 
+    function createOfflineStore() {
+      let snapshot = { workspaces: {}, sessions: {} }
+      const listeners = new Set()
+      return {
+        getSnapshot: () => snapshot,
+        subscribe: (listener) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        publish: (next) => {
+          snapshot = next
+          for (const listener of [...listeners]) {
+            try {
+              listener()
+            } catch (error) {
+              console.error('[lmw-plugin] offline listener failed:', error)
+            }
+          }
+        },
+      }
+    }
+
+    const offlineStore = createOfflineStore()
+
     /** Plugin-lifetime guard: mark Workspaces whose directory vanished and block them. */
     function startWorkspaceGuard(translate) {
       const tr = makeT(translate)
@@ -1751,6 +1781,7 @@ window.__ModuleLoader__.load({
             }
             if (!disposed) {
               statuses = { workspaces, sessions }
+              offlineStore.publish({ workspaces, sessions })
               mark()
               document.body.setAttribute('data-lmw-guard', JSON.stringify({
                 loaded: true,
@@ -1856,6 +1887,217 @@ window.__ModuleLoader__.load({
             snapshot.busy ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('sort.applying')) : null),
           h('div', { className: 'lmw-footbar' },
             h('button', { type: 'button', className: 'lmw-button', onClick: () => store.close() }, tr('dialog.close')))))
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Session tabs                                                        */
+    /* ------------------------------------------------------------------ */
+
+    const TABS_STORAGE_KEY = 'lmw.sessionTabs'
+    const ACTIVE_TAB_KEY = 'lmw.activeSessionTab'
+    const TABS_LIMIT = 20
+
+    function readStoredTabs() {
+      try {
+        const raw = JSON.parse(window.localStorage.getItem(TABS_STORAGE_KEY) ?? '[]')
+        if (!Array.isArray(raw)) return []
+        return raw
+          .filter((tab) => tab && typeof tab.id === 'string' && tab.id.length > 0)
+          .slice(-TABS_LIMIT)
+          .map((tab) => ({ id: tab.id, title: typeof tab.title === 'string' ? tab.title : '' }))
+      } catch {
+        return []
+      }
+    }
+
+    function readStoredActiveTab() {
+      try {
+        const id = window.localStorage.getItem(ACTIVE_TAB_KEY)
+        return typeof id === 'string' && id.length > 0 ? id : null
+      } catch {
+        return null
+      }
+    }
+
+    function createTabsStore(actions) {
+      let snapshot = { tabs: readStoredTabs(), activeId: readStoredActiveTab() }
+      const listeners = new Set()
+      const persist = () => {
+        try {
+          window.localStorage.setItem(TABS_STORAGE_KEY, JSON.stringify(snapshot.tabs))
+          if (snapshot.activeId === null) window.localStorage.removeItem(ACTIVE_TAB_KEY)
+          else window.localStorage.setItem(ACTIVE_TAB_KEY, snapshot.activeId)
+        } catch {
+          // Storage refusal only loses restoration.
+        }
+      }
+      const publish = (patch) => {
+        snapshot = { ...snapshot, ...patch }
+        persist()
+        for (const listener of [...listeners]) {
+          try {
+            listener()
+          } catch (error) {
+            console.error('[lmw-plugin] tabs listener failed:', error)
+          }
+        }
+      }
+      const setTitle = (id, title) => {
+        if (typeof title !== 'string' || title.length === 0) return
+        if (!snapshot.tabs.some((tab) => tab.id === id && tab.title !== title)) return
+        publish({ tabs: snapshot.tabs.map((tab) => (tab.id === id ? { ...tab, title } : tab)) })
+      }
+      const fetchTitles = async (ids) => {
+        if (ids.length === 0) return
+        try {
+          const data = await requestJson('POST', 'titles', { ids })
+          for (const [id, title] of Object.entries(data?.titles ?? {})) setTitle(id, title)
+        } catch (error) {
+          console.error('[lmw-plugin] reading tab titles failed:', error)
+        }
+      }
+      const add = (id, title) => {
+        if (snapshot.tabs.some((tab) => tab.id === id)) return
+        const tabs = [...snapshot.tabs, { id, title: typeof title === 'string' ? title : '' }].slice(-TABS_LIMIT)
+        publish({ tabs })
+        void fetchTitles([id])
+      }
+      const activate = (id) => {
+        add(id)
+        if (snapshot.activeId !== id) publish({ activeId: id })
+        try {
+          actions.openSession?.(id)
+        } catch (error) {
+          console.error('[lmw-plugin] opening a tab session failed:', error)
+        }
+      }
+      const sync = (id) => {
+        add(id)
+        if (snapshot.activeId !== id) publish({ activeId: id })
+      }
+      const close = (id) => {
+        const index = snapshot.tabs.findIndex((tab) => tab.id === id)
+        if (index === -1) return
+        const tabs = snapshot.tabs.filter((tab) => tab.id !== id)
+        let activeId = snapshot.activeId
+        if (activeId === id) {
+          const next = tabs[Math.min(index, tabs.length - 1)]
+          activeId = next === undefined ? null : next.id
+          try {
+            if (next === undefined) actions.startSession?.()
+            else actions.openSession?.(next.id)
+          } catch (error) {
+            console.error('[lmw-plugin] switching after closing a tab failed:', error)
+          }
+        }
+        publish({ tabs, activeId })
+      }
+      const restore = async () => {
+        if (snapshot.tabs.length > 0) void fetchTitles(snapshot.tabs.map((tab) => tab.id))
+        const active = snapshot.activeId
+        if (active === null) return
+        const row = document.querySelector('[data-row-key^="session:"][aria-selected="true"]')
+        const current = row?.getAttribute('data-row-key')?.slice('session:'.length)
+        if (current === active) return
+        if (offlineStore.getSnapshot().sessions[active] === true) return
+        try {
+          actions.openSession?.(active)
+        } catch (error) {
+          console.error('[lmw-plugin] restoring the active tab failed:', error)
+        }
+      }
+      return {
+        getSnapshot: () => snapshot,
+        subscribe: (listener) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        add,
+        activate,
+        sync,
+        close,
+        restore,
+      }
+    }
+
+    /** Watch which Session is current and keep the tab list in step. */
+    function startTabsSync(store) {
+      let timer = 0
+      const currentId = () => {
+        const row = document.querySelector('[data-row-key^="session:"][aria-selected="true"]')
+        const id = row?.getAttribute('data-row-key')?.slice('session:'.length)
+        return typeof id === 'string' && id.length > 0 ? id : null
+      }
+      const schedule = () => {
+        if (timer !== 0) return
+        timer = window.setTimeout(() => {
+          timer = 0
+          const id = currentId()
+          if (id !== null) store.sync(id)
+        }, 150)
+      }
+      const onSessionClick = (event) => {
+        const target = event.target instanceof Element ? event.target : null
+        const row = target === null ? null : target.closest('[data-row-key^="session:"]')
+        if (row === null) return
+        const id = row.getAttribute('data-row-key').slice('session:'.length)
+        if (offlineStore.getSnapshot().sessions[id] === true) return
+        store.sync(id)
+      }
+      document.addEventListener('click', onSessionClick, true)
+      const observer = new MutationObserver(schedule)
+      observer.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['aria-selected'] })
+      const initial = window.setTimeout(schedule, 600)
+      return () => {
+        document.removeEventListener('click', onSessionClick, true)
+        observer.disconnect()
+        window.clearTimeout(initial)
+        if (timer !== 0) window.clearTimeout(timer)
+      }
+    }
+
+    function TabsBar(props) {
+      const { store, offline } = props
+      if (store === undefined || offline === undefined) return null
+      return h(TabsBarInner, { store, offline, translate: props.translate })
+    }
+
+    function TabsBarInner(props) {
+      const { store, offline } = props
+      const tr = makeT(props.translate ?? props.t)
+      const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot)
+      const offlineSnapshot = useSyncExternalStore(offline.subscribe, offline.getSnapshot)
+      if (snapshot.tabs.length === 0) return null
+      return h('div', { className: 'lmw-tabs', role: 'tablist' },
+        snapshot.tabs.map((tab) => {
+          const missing = offlineSnapshot.sessions[tab.id] === true
+          const active = tab.id === snapshot.activeId
+          return h('div', {
+            key: tab.id,
+            className: `lmw-tab${active ? ' lmw-tab-active' : ''}${missing ? ' lmw-tab-offline' : ''}`,
+          },
+            h('button', {
+              type: 'button',
+              className: 'lmw-tab-label',
+              role: 'tab',
+              'aria-selected': active ? 'true' : 'false',
+              disabled: missing,
+              title: missing ? tr('tabs.offline') : (tab.title || tab.id),
+              onClick: () => {
+                if (!missing) store.activate(tab.id)
+              },
+            }, tab.title || tr('tabs.untitled')),
+            h('button', {
+              type: 'button',
+              className: 'lmw-tab-close',
+              'aria-label': tr('tabs.close'),
+              title: tr('tabs.close'),
+              onClick: (event) => {
+                event.stopPropagation()
+                store.close(tab.id)
+              },
+            }, '×'))
+        }))
     }
 
     /* ------------------------------------------------------------------ */
@@ -2015,6 +2257,14 @@ window.__ModuleLoader__.load({
       '.lmw-menu-row:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2))}',
       '.lmw-menu-glyph{display:inline-flex;flex:none;color:var(--dsw-alias-label-secondary)}',
       '.lmw-menu-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.lmw-tabs{display:flex;align-items:center;gap:2px;height:30px;max-width:min(42vw,520px);min-width:0;overflow-x:auto;overflow-y:hidden;-webkit-app-region:no-drag}',
+      '.lmw-tab{display:flex;align-items:center;flex:none;max-width:190px;height:24px;border:0.5px solid transparent;border-radius:6px;color:var(--dsw-alias-label-secondary);font-size:12px}',
+      '.lmw-tab-active{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}',
+      '.lmw-tab-offline{opacity:.45;filter:grayscale(1)}',
+      '.lmw-tab-label{min-width:0;max-width:150px;height:100%;padding:0 6px;border:0;background:transparent;color:inherit;font:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}',
+      '.lmw-tab-label:disabled{cursor:not-allowed}',
+      '.lmw-tab-close{height:100%;padding:0 5px;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:.65}',
+      '.lmw-tab-close:hover{opacity:1}',
       '[data-lmw-offline]{opacity:.45;filter:grayscale(1);cursor:not-allowed!important}',
       '[data-lmw-offline] *{cursor:not-allowed!important}',
       '[data-lmw-offline-composer]{opacity:.55;cursor:not-allowed!important}',
@@ -2092,6 +2342,16 @@ window.__ModuleLoader__.load({
           }
         }, 'lmw: workspace sort retries')
 
+        const tabsStore = createTabsStore({
+          openSession: (id) => { ctx.uiWorkspace?.openSession?.(id) },
+          startSession: () => { ctx.uiWorkspace?.startSession?.() },
+        })
+        ctx.effect(() => startTabsSync(tabsStore), 'lmw: session tabs sync')
+        ctx.effect(() => {
+          const timer = window.setTimeout(() => { void tabsStore.restore() }, 700)
+          return () => window.clearTimeout(timer)
+        }, 'lmw: session tabs restore')
+
         ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
           name: 'sidebar.footer.action',
           id: 'lmw-footer',
@@ -2146,6 +2406,15 @@ window.__ModuleLoader__.load({
           order: 900,
           inject: () => ({ workspaces: ctx.workspaces }),
         }, WorkspacePathDecorator))
+
+        try {
+          ctx.slots.inject('conversation.header.leading', () => ctx.slots.register({
+            name: 'conversation.header.leading',
+            inject: () => ({ store: tabsStore, offline: offlineStore, translate: t }),
+          }, TabsBar))
+        } catch (error) {
+          console.error('[lmw-plugin] registering the tab bar failed:', error)
+        }
 
         store.boot().catch((error) => {
           console.error('[lmw-plugin] startup scan failed:', error)
