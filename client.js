@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'lmw'
-    const CLIENT_VERSION = '1.3.1'
+    const CLIENT_VERSION = '1.3.2'
     const ROUTE = 'lmw-plugin'
 
     /* ------------------------------------------------------------------ */
@@ -2371,7 +2371,7 @@ window.__ModuleLoader__.load({
       '.lmw-tab-label:disabled{cursor:not-allowed}',
       '.lmw-tab-close{height:100%;padding:0 5px;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:.65}',
       '.lmw-tab-close:hover{opacity:1}',
-      '.lmw-balance{display:inline-flex;align-items:center;gap:4px;min-height:20px;padding:0 8px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:20px;text-decoration:none;cursor:default}',
+      '.lmw-balance{order:1;display:inline-flex;align-items:center;gap:4px;min-height:20px;padding:0 8px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:20px;text-decoration:none;cursor:default}',
       '.lmw-balance-link{cursor:pointer}',
       '.lmw-balance-link:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2));color:var(--dsw-alias-label-primary)}',
       '.lmw-balance-label{color:inherit;opacity:.8}',
