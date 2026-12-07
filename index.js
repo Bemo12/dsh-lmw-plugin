@@ -1093,7 +1093,7 @@ function subtreeActivity(workspaces, own) {
 }
 
 /** Order workspaces by path, title, or latest session activity, then persist via insertBefore. */
-async function sortWorkspaceOrder(ctx, mode) {
+async function sortWorkspaceOrder(ctx, mode, apply = true) {
   const workspaces = ctx.workspaceRegistry.list()
   const ownActivity = mode === 'activity' ? await workspaceActivity(ctx) : undefined
   const activity = mode === 'activity' ? subtreeActivity(workspaces, ownActivity) : undefined
@@ -1112,6 +1112,15 @@ async function sortWorkspaceOrder(ctx, mode) {
     return left.path.localeCompare(right.path)
   }
   const ordered = [...workspaces].sort(compare)
+  if (apply === false) {
+    return ordered.map((workspace) => ({
+      id: String(workspace.id),
+      path: workspace.path,
+      title: workspace.title,
+      activity: activity?.get(String(workspace.id)) ?? 0,
+      ownActivity: ownActivity?.get(String(workspace.id)) ?? 0,
+    }))
+  }
   // Move through the official controller so its follow stream publishes the
   // `order` increment; mutating the registry directly leaves open Clients on
   // their stale display order until they reload.
@@ -1479,7 +1488,7 @@ export function apply(ctx, config) {
         return
       }
       try {
-        const order = await sortWorkspaceOrder(ctx, mode)
+        const order = await sortWorkspaceOrder(ctx, mode, body.value?.apply !== false)
         sendJson(res, 200, { ok: true, mode, order })
       } catch (error) {
         internalFailure(res, error, 'workspace sort')

@@ -1617,7 +1617,8 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function createSortStore() {
+    function createSortStore(options = {}) {
+      const applyRemote = options.applyRemote
       let snapshot = { open: false, busy: false, error: null, mode: readStoredSortMode() }
       const listeners = new Set()
       const publish = (patch) => {
@@ -1643,7 +1644,8 @@ window.__ModuleLoader__.load({
         }
         publish({ busy: true, error: null })
         try {
-          const result = await requestJson('POST', 'workspaces/sort', { mode })
+          const result = await requestJson('POST', 'workspaces/sort', { mode, apply: applyRemote === undefined })
+          if (applyRemote !== undefined && Array.isArray(result?.order)) await applyRemote(result.order)
           try {
             window.localStorage.setItem(SORT_STORAGE_KEY, mode)
           } catch {
@@ -1661,7 +1663,8 @@ window.__ModuleLoader__.load({
         const mode = snapshot.mode
         if (mode === null) return
         try {
-          const result = await requestJson('POST', 'workspaces/sort', { mode })
+          const result = await requestJson('POST', 'workspaces/sort', { mode, apply: applyRemote === undefined })
+          if (applyRemote !== undefined && Array.isArray(result?.order)) await applyRemote(result.order)
           document.body.setAttribute('data-lmw-sort', JSON.stringify({ mode, auto: true, at: Date.now(), order: result?.order ?? [] }))
         } catch (error) {
           document.body.setAttribute('data-lmw-sort', JSON.stringify({ mode, auto: true, at: Date.now(), error: messageOf(error) }))
@@ -2463,7 +2466,19 @@ window.__ModuleLoader__.load({
           },
           refreshSessions: refreshSessionList,
         })
-        const sortStore = createSortStore()
+        const remote = typeof ctx.get === 'function' ? ctx.get('remote') : undefined
+        const remoteWorkspace = remote?.workspace
+        const applyRemote = remoteWorkspace !== undefined && typeof remoteWorkspace.insertBefore === 'function'
+          ? async (order) => {
+            for (let index = order.length - 1; index >= 0; index -= 1) {
+              const before = order[index + 1]
+              await remoteWorkspace.insertBefore(before === undefined
+                ? { workspaceId: order[index].id }
+                : { workspaceId: order[index].id, beforeWorkspaceId: before.id })
+            }
+          }
+          : undefined
+        const sortStore = createSortStore({ applyRemote })
         // Re-apply the remembered arrangement at startup and after a page reload;
         // the route can still be starting when the client loads, so retry.
         void sortStore.autoApply()
