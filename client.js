@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'lmw'
-    const CLIENT_VERSION = '1.1.0'
+    const CLIENT_VERSION = '1.1.1'
     const ROUTE = 'lmw-plugin'
 
     /* ------------------------------------------------------------------ */
@@ -1099,11 +1099,8 @@ window.__ModuleLoader__.load({
 
     /** One footer seat holding the three actions stacked, so labels stay readable. */
     function FooterActionsPanel(props) {
-      const { wide, store, importStore, sortStore } = props
+      const { wide } = props
       const tr = makeT(props.translate ?? props.t)
-      const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot)
-      const importSnapshot = useSyncExternalStore(importStore.subscribe, importStore.getSnapshot)
-      const count = snapshot.data?.counts?.unassignedSessions ?? 0
       return h(
         'div',
         { className: 'lmw-foot-stack' },
@@ -1120,31 +1117,30 @@ window.__ModuleLoader__.load({
             }
           },
         }),
-        h(FootRow, {
-          wide,
-          glyph: GLYPH,
-          label: tr('footer.label'),
-          aria: tr('footer.aria'),
-          expanded: snapshot.dialogOpen === true,
-          badge: count > 0 ? String(count) : '',
-          onClick: () => store.toggle(),
-        }),
-        h(FootRow, {
-          wide,
-          glyph: IMPORT_GLYPH,
-          label: tr('import.footer'),
-          aria: tr('import.footerAria'),
-          expanded: importSnapshot.dialogOpen === true,
-          onClick: () => importStore.toggle(),
-        }),
-        h(FootRow, {
-          wide,
-          glyph: SORT_GLYPH,
-          label: tr('sort.footer'),
-          aria: tr('sort.title'),
-          onClick: () => sortStore.toggle(),
-        }),
       )
+    }
+
+    /** The three feature entries live in the sidebar panel list's More menu. */
+    function LmwMenuActions(props) {
+      const { onDismiss, store, importStore, sortStore } = props
+      const tr = makeT(props.translate ?? props.t)
+      const row = (key, glyph, label, run) => h('button', {
+        type: 'button',
+        className: 'lmw-menu-row',
+        key,
+        onClick: () => {
+          try {
+            onDismiss?.()
+          } catch {
+            // A menu that already closed is not an error.
+          }
+          run()
+        },
+      }, h('span', { className: 'lmw-menu-glyph', 'aria-hidden': 'true' }, glyph), h('span', { className: 'lmw-menu-text' }, label))
+      return h('div', { className: 'lmw-menu-group' },
+        row('assign', GLYPH, tr('footer.label'), () => store.open('assign')),
+        row('import', IMPORT_GLYPH, tr('import.footer'), () => importStore.open()),
+        row('sort', SORT_GLYPH, tr('sort.footer'), () => sortStore.open()))
     }
 
     /* ------------------------------------------------------------------ */
@@ -2014,6 +2010,11 @@ window.__ModuleLoader__.load({
       '.lmw-sort-option{justify-content:flex-start;width:100%}',
       '.lmw-sort-active{color:var(--dsw-alias-brand-primary);border-color:color-mix(in srgb,var(--dsw-alias-brand-primary) 45%,var(--dsw-alias-border-l2))}',
       '.lmw-sort-check{margin-left:auto;font-size:12px}',
+      '.lmw-menu-group{display:flex;flex-direction:column;gap:2px;padding:4px 0;margin-top:4px;border-top:0.5px solid var(--dsw-alias-border-l1)}',
+      '.lmw-menu-row{display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:0 10px;border:0;background:transparent;color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px;font-family:inherit;text-align:left;cursor:pointer;border-radius:6px}',
+      '.lmw-menu-row:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2))}',
+      '.lmw-menu-glyph{display:inline-flex;flex:none;color:var(--dsw-alias-label-secondary)}',
+      '.lmw-menu-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '[data-lmw-offline]{opacity:.45;filter:grayscale(1);cursor:not-allowed!important}',
       '[data-lmw-offline] *{cursor:not-allowed!important}',
       '[data-lmw-offline-composer]{opacity:.55;cursor:not-allowed!important}',
@@ -2098,6 +2099,14 @@ window.__ModuleLoader__.load({
           locale: NS,
           inject: () => ({ store, importStore, sortStore, translate: t }),
         }, FooterActionsPanel))
+
+        ctx.slots.inject('sidebar.panellist.actions', () => ctx.slots.register({
+          name: 'sidebar.panellist.actions',
+          id: 'lmw-actions',
+          order: 100,
+          locale: NS,
+          inject: () => ({ store, importStore, sortStore, translate: t }),
+        }, LmwMenuActions))
 
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',
