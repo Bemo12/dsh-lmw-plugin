@@ -38,6 +38,7 @@ const IMPORT_APPLY_PATH = '/lmw-plugin/import/apply'
 const WORKSPACE_STATUS_PATH = '/lmw-plugin/workspaces/status'
 const WORKSPACE_SORT_PATH = '/lmw-plugin/workspaces/sort'
 const TITLES_PATH = '/lmw-plugin/titles'
+const ACCOUNT_PATH = '/lmw-plugin/account'
 const MAX_BODY_BYTES = 64 * 1024
 /** One canonical DSH generation filename: `session.v4.jsonl.zstd` (or plain JSONL). */
 const SESSION_FILE_NAME = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/
@@ -1514,4 +1515,38 @@ export function apply(ctx, config) {
       }
     },
   }), `lmw-plugin: POST ${TITLES_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: ACCOUNT_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'GET') {
+        sendMethodNotAllowed(res, 'GET')
+        return
+      }
+      try {
+        const account = typeof ctx.get === 'function' ? ctx.get('deepseekAccount') : undefined
+        if (account === undefined || typeof account.getState !== 'function') {
+          sendJson(res, 200, { ok: true, signedIn: false, links: null, balance: null })
+          return
+        }
+        const state = await account.getState()
+        if (state.status !== 'credential-stored') {
+          sendJson(res, 200, { ok: true, signedIn: false, links: state.links ?? null, balance: null })
+          return
+        }
+        const language = String(req.headers['accept-language'] ?? 'en').split(',')[0].split(';')[0].trim() || 'en'
+        const client = {
+          version: '1.3.0',
+          locale: language,
+          timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
+        }
+        const balance = await account.getBalance(client)
+        sendJson(res, 200, { ok: true, signedIn: true, links: state.links ?? null, balance })
+      } catch (error) {
+        internalFailure(res, error, 'account balance')
+      }
+    },
+  }), `lmw-plugin: GET ${ACCOUNT_PATH}`)
 }
