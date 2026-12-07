@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'lmw'
-    const CLIENT_VERSION = '1.3.4'
+    const CLIENT_VERSION = '1.3.5'
     const ROUTE = 'lmw-plugin'
 
     /* ------------------------------------------------------------------ */
@@ -2466,8 +2466,14 @@ window.__ModuleLoader__.load({
           },
           refreshSessions: refreshSessionList,
         })
-        const remote = typeof ctx.get === 'function' ? ctx.get('remote') : undefined
-        const remoteWorkspace = remote?.workspace
+        let remoteWorkspace
+        try {
+          const remote = typeof ctx.get === 'function' ? ctx.get('remote') : undefined
+          remoteWorkspace = remote?.workspace
+        } catch (error) {
+          remoteWorkspace = undefined
+          console.error('[lmw-plugin] reading the remote workspace namespace failed:', error)
+        }
         const applyRemote = remoteWorkspace !== undefined && typeof remoteWorkspace.insertBefore === 'function'
           ? async (order) => {
             for (let index = order.length - 1; index >= 0; index -= 1) {
