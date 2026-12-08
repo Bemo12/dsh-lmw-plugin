@@ -2489,6 +2489,27 @@ window.__ModuleLoader__.load({
             for (const timer of timers) window.clearTimeout(timer)
           }
         }, 'lmw: workspace sort retries')
+        // The sidebar stores the grouping choice itself, so switching between
+        // "Workspace" and "Workspace tree" needs a fresh sort under the new
+        // ancestry rule; poll the stored view and re-apply on change.
+        ctx.effect(() => {
+          let lastTree = readGroupIsTree()
+          const check = () => {
+            const nextTree = readGroupIsTree()
+            if (nextTree === lastTree) return
+            lastTree = nextTree
+            void sortStore.autoApply()
+          }
+          const timer = window.setInterval(check, 1500)
+          const onStorage = (event) => {
+            if (event.key === VIEW_STORAGE_KEY) check()
+          }
+          window.addEventListener('storage', onStorage)
+          return () => {
+            window.clearInterval(timer)
+            window.removeEventListener('storage', onStorage)
+          }
+        }, 'lmw: workspace grouping watcher')
 
         const tabsStore = createTabsStore({
           openSession: (id) => { ctx.uiWorkspace?.openSession?.(id) },
