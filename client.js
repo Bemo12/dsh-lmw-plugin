@@ -1152,6 +1152,14 @@ window.__ModuleLoader__.load({
       h('path', { d: 'M3.2 10.5v1.3A1.2 1.2 0 0 0 4.4 13h7.2a1.2 1.2 0 0 0 1.2-1.2v-1.3', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round' }),
     )
 
+    const EXPORT_GLYPH = h(
+      'svg',
+      { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true', focusable: 'false' },
+      h('path', { d: 'M8 12V4', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round' }),
+      h('path', { d: 'M5.2 6.8 8 4l2.8 2.8', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
+      h('path', { d: 'M3 13h10', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round' }),
+    )
+
     function FootRow(props) {
       const { wide, glyph, label, aria, expanded, onClick, badge, badgeAlert } = props
       return h(
@@ -1266,11 +1274,12 @@ window.__ModuleLoader__.load({
     }
 
     function ExportDialog(props) {
-      const { store, sessions } = props
+      const { store, sessions, pickDirectory } = props
       const tr = makeT(props.translate ?? props.t)
       const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot)
       const list = useSyncExternalStore(sessions?.subscribe ?? EMPTY_SUBSCRIBE, sessions?.getSnapshot ?? EMPTY_SNAPSHOT)
       const dialogRef = useRef(null)
+      const [browsing, setBrowsing] = useState(false)
       useEffect(() => {
         if (!snapshot.open) return undefined
         const timer = window.setTimeout(() => {
@@ -1323,7 +1332,23 @@ window.__ModuleLoader__.load({
                 value: snapshot.path,
                 placeholder: tr('export.pathPlaceholder'),
                 onChange: (event) => store.setPath(event.target.value),
-              })),
+              }),
+              h('button', {
+                type: 'button',
+                className: 'lmw-button',
+                disabled: browsing || typeof pickDirectory !== 'function',
+                onClick: async () => {
+                  setBrowsing(true)
+                  try {
+                    const picked = await pickDirectory()
+                    if (typeof picked === 'string' && picked.length > 0) store.setPath(picked)
+                  } catch {
+                    // A cancelled or unavailable chooser leaves the field as it is.
+                  } finally {
+                    setBrowsing(false)
+                  }
+                },
+              }, browsing ? tr('import.scanning') : tr('import.browse'))),
             h('label', { className: 'lmw-import-path' },
               h('input', {
                 type: 'checkbox',
@@ -1391,7 +1416,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'lmw-menu-group' },
         row('assign', GLYPH, tr('footer.label'), () => store.open('assign')),
         row('import', IMPORT_GLYPH, tr('import.footer'), () => importStore.open()),
-        row('export', '⇪', tr('export.footer'), () => exportStore.open()),
+        row('export', EXPORT_GLYPH, tr('export.footer'), () => exportStore.open()),
         row('sort', SORT_GLYPH, tr('sort.footer'), () => sortStore.open()))
     }
 
@@ -2824,7 +2849,14 @@ window.__ModuleLoader__.load({
           id: 'lmw-export-dialog',
           order: 615,
           locale: NS,
-          inject: () => ({ store: exportStore, sessions: ctx.sessions?.list, translate: t }),
+          inject: () => ({
+            store: exportStore,
+            sessions: ctx.sessions?.list,
+            translate: t,
+            pickDirectory: typeof ctx.uiWorkspace?.pickDirectory === 'function'
+              ? () => ctx.uiWorkspace.pickDirectory()
+              : undefined,
+          }),
         }, ExportDialog))
 
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
