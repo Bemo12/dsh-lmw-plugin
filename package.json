@@ -1,6 +1,6 @@
 {
   "name": "dsh-lmw-plugin",
-  "version": "1.4.0",
+  "version": "1.3.9",
   "description": "Session assignment, session import, and workspace path subtitles for DeepSeek Harness",
   "type": "module",
   "license": "MIT",
