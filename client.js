@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'lmw'
-    const CLIENT_VERSION = '1.3.9'
+    const CLIENT_VERSION = '1.4.0'
     const ROUTE = 'lmw-plugin'
 
     /* ------------------------------------------------------------------ */
@@ -126,6 +126,10 @@ window.__ModuleLoader__.load({
         'import.result.skipped': 'skipped',
         'import.result.rescan': 'Scan again',
         'import.result.close': 'Close',
+        'import.repair.body': 'Import added the missing system head to {count} source log(s). Repair the original files in the source directory too?',
+        'import.repair.source': 'Repair source files',
+        'import.repair.skip': 'Keep source unchanged',
+        'import.repair.done': 'Source repair: {repaired} repaired, {failed} failed',
         'import.error.noPath': 'Enter a directory first',
         'import.error.scan': 'Scan failed: {message}',
         'import.error.apply': 'Import failed: {message}',
@@ -248,6 +252,10 @@ window.__ModuleLoader__.load({
         'import.result.skipped': '跳过',
         'import.result.rescan': '重新识别',
         'import.result.close': '关闭',
+        'import.repair.body': '{count} 个源日志在导入时补齐了系统头。是否同时修正源目录中的原文件？',
+        'import.repair.source': '修正源文件',
+        'import.repair.skip': '保持源文件不变',
+        'import.repair.done': '源文件修复：成功 {repaired} 个，失败 {failed} 个',
         'import.error.noPath': '请填写目录',
         'import.error.scan': '识别失败：{message}',
         'import.error.apply': '添加失败：{message}',
@@ -519,6 +527,9 @@ window.__ModuleLoader__.load({
         applying: false,
         result: null,
         applyError: null,
+        repairPrompt: null,
+        repairing: false,
+        repairResult: null,
       }
       const listeners = new Set()
       const publish = (patch) => {
@@ -533,13 +544,13 @@ window.__ModuleLoader__.load({
       }
 
       const open = () => publish({ dialogOpen: true })
-      const close = () => publish({ dialogOpen: false, result: null, applyError: null, error: null })
+      const close = () => publish({ dialogOpen: false, result: null, applyError: null, error: null, repairPrompt: null, repairResult: null })
       const toggle = () => {
         if (snapshot.dialogOpen) close()
         else open()
       }
       const setPath = (path) => publish({ path })
-      const reset = () => publish({ scan: null, result: null, error: null, applyError: null })
+      const reset = () => publish({ scan: null, result: null, error: null, applyError: null, repairPrompt: null, repairResult: null })
 
       const scanNow = async () => {
         const path = snapshot.path.trim()
@@ -547,7 +558,7 @@ window.__ModuleLoader__.load({
           publish({ error: 'no-path' })
           return null
         }
-        publish({ scanning: true, error: null, scan: null, result: null, applyError: null })
+        publish({ scanning: true, error: null, scan: null, result: null, applyError: null, repairPrompt: null, repairResult: null })
         try {
           const data = await requestJson('POST', 'import/scan', { path })
           publish({ scanning: false, scan: data })
@@ -561,10 +572,15 @@ window.__ModuleLoader__.load({
       const apply = async (sessionIds) => {
         if (snapshot.applying) return null
         if (sessionIds.length === 0) return null
-        publish({ applying: true, result: null, applyError: null })
+        publish({ applying: true, result: null, applyError: null, repairPrompt: null, repairResult: null })
         try {
           const data = await requestJson('POST', 'import/apply', { path: snapshot.path.trim(), sessionIds })
-          publish({ applying: false, result: data })
+          const repairedSources = Array.isArray(data?.repairedSources) ? data.repairedSources : []
+          publish({
+            applying: false,
+            result: data,
+            repairPrompt: repairedSources.length > 0 ? repairedSources : null,
+          })
           const workspaceIds = (data?.results ?? [])
             .map((entry) => entry?.workspace?.workspaceId)
             .filter((id) => typeof id === 'string' && id.length > 0)
@@ -592,6 +608,21 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const repairSource = async () => {
+        const files = snapshot.repairPrompt
+        if (!Array.isArray(files) || files.length === 0 || snapshot.repairing) return null
+        publish({ repairing: true, repairResult: null })
+        try {
+          const data = await requestJson('POST', 'import/repair-source', { files })
+          publish({ repairing: false, repairPrompt: null, repairResult: data })
+          return data
+        } catch (error) {
+          publish({ repairing: false, repairResult: { repaired: 0, failed: files.length, error: messageOf(error) } })
+          return null
+        }
+      }
+      const dismissRepair = () => publish({ repairPrompt: null })
+
       return {
         getSnapshot: () => snapshot,
         subscribe: (listener) => {
@@ -607,6 +638,8 @@ window.__ModuleLoader__.load({
         reset,
         scanNow,
         apply,
+        repairSource,
+        dismissRepair,
       }
     }
 
@@ -1445,6 +1478,25 @@ window.__ModuleLoader__.load({
               + (entry.workspace === undefined ? '' : ` · ${entry.workspace.path}`)
               + (entry.message === undefined ? '' : ` · ${entry.message}`),
             )))
+            : null,
+          snapshot.repairPrompt !== null && snapshot.repairPrompt !== undefined
+            ? h('div', { className: 'lmw-note-block' },
+              h('p', { className: 'lmw-note lmw-note-flush' }, tr('import.repair.body', { count: snapshot.repairPrompt.length })),
+              h('div', { className: 'lmw-result-actions' },
+                h('button', {
+                  type: 'button',
+                  className: 'lmw-button lmw-primary',
+                  disabled: snapshot.repairing === true,
+                  onClick: () => { void store.repairSource() },
+                }, snapshot.repairing === true ? tr('import.scanning') : tr('import.repair.source')),
+                h('button', { type: 'button', className: 'lmw-button', onClick: () => store.dismissRepair() }, tr('import.repair.skip'))))
+            : null,
+          snapshot.repairResult !== null && snapshot.repairResult !== undefined
+            ? h('p', { className: 'lmw-note lmw-note-flush' },
+              tr('import.repair.done', {
+                repaired: snapshot.repairResult.repaired ?? 0,
+                failed: snapshot.repairResult.failed ?? 0,
+              }))
             : null,
           h('div', { className: 'lmw-result-actions' },
             h('button', { type: 'button', className: 'lmw-button', onClick: () => { void store.scanNow() } }, tr('import.result.rescan')),

@@ -35,6 +35,7 @@ const ASSIGN_PATH = '/lmw-plugin/assign'
 const SKILLS_PATH = '/lmw-plugin/skills'
 const IMPORT_SCAN_PATH = '/lmw-plugin/import/scan'
 const IMPORT_APPLY_PATH = '/lmw-plugin/import/apply'
+const IMPORT_REPAIR_PATH = '/lmw-plugin/import/repair-source'
 const WORKSPACE_STATUS_PATH = '/lmw-plugin/workspaces/status'
 const WORKSPACE_SORT_PATH = '/lmw-plugin/workspaces/sort'
 const TITLES_PATH = '/lmw-plugin/titles'
@@ -1188,7 +1189,7 @@ function encodeSessionEvents(events) {
  * @param {Buffer} buffer - stored log bytes.
  * @returns {Buffer} the repaired log, or the original buffer when no repair is needed.
  */
-function repairSessionLog(buffer) {
+function repairSessionLog(buffer, synthetic) {
   let events
   try {
     events = decodeSessionEvents(buffer)
@@ -1199,15 +1200,19 @@ function repairSessionLog(buffer) {
   const firstSurface = events.find((event) => SURFACE_TYPES.has(event.type))
   if (firstSurface === undefined) return buffer
   if (firstSurface.type === 'system/message' && firstSurface.surfaceOp === 'append') return buffer
-  const template = [...events].reverse().find((event) => event.type === 'system/message')
-  if (template === undefined) return buffer
-  const head = JSON.parse(JSON.stringify(template))
-  head.seq = firstSurface.seq
-  head.time = firstSurface.time
-  head.surfaceOp = 'append'
-  if (head.data !== undefined) {
-    head.data.turn = firstSurface.data?.turn ?? 1
-    head.data.step = firstSurface.data?.step ?? 1
+  const logTemplate = [...events].reverse().find((event) => event.type === 'system/message')
+  const message = logTemplate?.data?.message ?? synthetic
+  if (message === undefined || message === null) return buffer
+  const head = {
+    type: 'system/message',
+    seq: firstSurface.seq,
+    time: firstSurface.time,
+    surfaceOp: 'append',
+    data: {
+      turn: firstSurface.data?.turn ?? 1,
+      step: firstSurface.data?.step ?? 1,
+      message: JSON.parse(JSON.stringify(message)),
+    },
   }
   const insertIndex = events.indexOf(firstSurface)
   events.splice(insertIndex, 0, head)
@@ -1226,16 +1231,42 @@ function repairSessionLog(buffer) {
 }
 
 /** Repair one copied session file in place; returns whether it changed. */
-async function repairSessionFile(file) {
+async function repairSessionFile(file, synthetic) {
   try {
     const bytes = await readFile(file)
-    const repaired = repairSessionLog(bytes)
+    const repaired = repairSessionLog(bytes, synthetic)
     if (repaired === bytes) return false
     await writeFile(file, repaired)
     return true
   } catch {
     return false
   }
+}
+
+/** Reuse the current build's own system prompt as a synthetic head. */
+let SYSTEM_HEAD_TEMPLATE
+async function systemHeadTemplate(ctx) {
+  if (SYSTEM_HEAD_TEMPLATE !== undefined) return SYSTEM_HEAD_TEMPLATE
+  try {
+    const list = await ctx.sessionPersistence.list()
+    for (const snapshot of list) {
+      const file = snapshot?.location?.path
+      if (typeof file !== 'string') continue
+      try {
+        const first = decodeSessionEvents(await readFile(file)).find((event) => SURFACE_TYPES.has(event.type))
+        if (first?.type === 'system/message' && first.data?.message !== undefined) {
+          SYSTEM_HEAD_TEMPLATE = first.data.message
+          return SYSTEM_HEAD_TEMPLATE
+        }
+      } catch {
+        // Try the next session.
+      }
+    }
+  } catch {
+    // No template available; the caller leaves the log unchanged.
+  }
+  SYSTEM_HEAD_TEMPLATE = null
+  return null
 }
 
 /**
@@ -1259,6 +1290,8 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
   }
 
   const results = []
+  const repairedSources = []
+  const synthetic = await systemHeadTemplate(ctx)
   let added = 0
   let replaced = 0
   let failed = 0
@@ -1275,7 +1308,7 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
         const target = targetSessionPath(root, entry.cwd, id, compression)
         await mkdir(dirname(target), { recursive: true })
         await copyFile(entry.sourceFile, target)
-        await repairSessionFile(target)
+        if (await repairSessionFile(target, synthetic)) repairedSources.push(entry.sourceFile)
         let workspace
         if (typeof entry.cwd === 'string' && entry.cwd.length > 0) {
           try {
@@ -1316,7 +1349,7 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
         await copyFile(entry.existingPath, backup)
         try {
           await copyFile(entry.sourceFile, entry.existingPath)
-          await repairSessionFile(entry.existingPath)
+          if (await repairSessionFile(entry.existingPath, synthetic)) repairedSources.push(entry.sourceFile)
         } catch (error) {
           try {
             await copyFile(backup, entry.existingPath)
@@ -1346,6 +1379,7 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
       ok: true,
       source: scan.payload.source,
       results,
+      repairedSources,
       counts: { added, replaced, failed, skipped },
       generatedAt: new Date().toISOString(),
     },
@@ -1523,6 +1557,56 @@ export function apply(ctx, config) {
       }
     },
   }), `lmw-plugin: POST ${IMPORT_APPLY_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: IMPORT_REPAIR_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res, 'POST')
+        return
+      }
+      if (!isJsonRequest(req)) {
+        sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: 'content-type must be application/json' } })
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: { code: 'bad-body', message: 'the request body was rejected' } })
+        return
+      }
+      try {
+        const files = Array.isArray(body.value?.files)
+          ? body.value.files.filter((file) => typeof file === 'string' && isAbsolute(file))
+          : []
+        const synthetic = await systemHeadTemplate(ctx)
+        const results = []
+        let repaired = 0
+        let failed = 0
+        for (const file of files) {
+          try {
+            const bytes = await readFile(file)
+            const next = repairSessionLog(bytes, synthetic)
+            if (next === bytes) {
+              results.push({ file, repaired: false })
+              continue
+            }
+            await writeFile(`${file}.lmw-bak`, bytes)
+            await writeFile(file, next)
+            repaired += 1
+            results.push({ file, repaired: true })
+          } catch (error) {
+            failed += 1
+            results.push({ file, repaired: false, message: errorMessage(error) })
+          }
+        }
+        sendJson(res, 200, { ok: true, repaired, failed, results })
+      } catch (error) {
+        internalFailure(res, error, 'import source repair')
+      }
+    },
+  }), `lmw-plugin: POST ${IMPORT_REPAIR_PATH}`)
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
