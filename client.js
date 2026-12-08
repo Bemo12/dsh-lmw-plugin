@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'lmw'
-    const CLIENT_VERSION = '1.3.9'
+    const CLIENT_VERSION = '1.4.0'
     const ROUTE = 'lmw-plugin'
 
     /* ------------------------------------------------------------------ */
@@ -2605,6 +2605,9 @@ window.__ModuleLoader__.load({
       '.lmw-group-path{flex:1;min-width:0;font-size:12.5px;line-height:17px;font-weight:600;overflow-wrap:anywhere;word-break:break-word}',
       '.lmw-count{flex:none;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:17px;white-space:nowrap}',
       '.lmw-sessions{list-style:none;margin:0;padding:5px 8px 7px 30px;display:flex;flex-direction:column;gap:2px}',
+      '.lmw-session{min-width:0}',
+      '.lmw-groups{display:flex;flex-direction:column;gap:12px}',
+      '.lmw-note-block{display:flex;flex-direction:column;gap:6px;margin-top:6px}',
       '.lmw-session-label{display:flex;align-items:center;gap:8px;min-height:26px;padding:2px 6px;border-radius:6px;cursor:pointer}',
       '.lmw-session-label:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2))}',
       '.lmw-session-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',

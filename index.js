@@ -1161,21 +1161,30 @@ async function warmOneSession(ctx, id, settings) {
 
 const SURFACE_TYPES = new Set(['user/message', 'assistant/message', 'tool/result', 'system/message'])
 
-/** Decode a stored session log into its JSON events. */
+/** Decode a stored session log (zstd frames or plain JSONL) into its events. */
 function decodeSessionEvents(buffer) {
   const events = []
-  for (const range of scanZstdFrameRanges(buffer)) {
-    const text = zstdDecompressSync(buffer.subarray(range.start, range.end)).toString('utf8')
+  const push = (text) => {
     for (const line of text.split('\n')) {
       if (line.trim().length === 0) continue
       events.push(JSON.parse(line))
     }
   }
+  const ranges = scanZstdFrameRanges(buffer)
+  if (ranges.length === 0) {
+    push(buffer.toString('utf8'))
+    return events
+  }
+  for (const range of ranges) {
+    push(zstdDecompressSync(buffer.subarray(range.start, range.end)).toString('utf8'))
+  }
   return events
 }
 
-/** Encode events like the JSONL backend: a header-only checksummed frame, then one frame per event. */
-function encodeSessionEvents(events) {
+/** Encode events like the JSONL backend in either configured compression. */
+function encodeSessionEvents(events, compression = 'zstd') {
+  const text = `${events.map((event) => JSON.stringify(event)).join('\n')}\n`
+  if (compression !== 'zstd') return Buffer.from(text, 'utf8')
   const options = { params: { [constants.ZSTD_c_checksumFlag]: 1 } }
   const frame = (event) => zstdCompressSync(Buffer.from(`${JSON.stringify(event)}\n`, 'utf8'), options)
   return Buffer.concat([frame(events[0]), ...events.slice(1).map(frame)])
@@ -1190,7 +1199,7 @@ function encodeSessionEvents(events) {
  * @param {Buffer} buffer - stored log bytes.
  * @returns {Buffer} the repaired log, or the original buffer when no repair is needed.
  */
-function repairSessionLog(buffer, synthetic) {
+function repairSessionLog(buffer, synthetic, compression = 'zstd') {
   let events
   try {
     events = decodeSessionEvents(buffer)
@@ -1228,14 +1237,14 @@ function repairSessionLog(buffer, synthetic) {
     if (Array.isArray(data.messageSeqs)) data.messageSeqs = data.messageSeqs.map(shift)
     if (typeof data.throughSeq === 'number') data.throughSeq = shift(data.throughSeq)
   }
-  return encodeSessionEvents(events)
+  return encodeSessionEvents(events, compression)
 }
 
 /** Repair one copied session file in place; returns whether it changed. */
-async function repairSessionFile(file, synthetic) {
+async function repairSessionFile(file, synthetic, compression = 'zstd') {
   try {
     const bytes = await readFile(file)
-    const repaired = repairSessionLog(bytes, synthetic)
+    const repaired = repairSessionLog(bytes, synthetic, compression)
     if (repaired === bytes) return false
     await writeFile(file, repaired)
     return true
@@ -1296,7 +1305,7 @@ async function copyAttachmentTree(sourceRoot) {
 }
 
 /** Replace image items whose attachment object is missing; returns the count. */
-async function replaceMissingAttachments(file) {
+async function replaceMissingAttachments(file, compression = 'zstd') {
   try {
     const bytes = await readFile(file)
     const events = decodeSessionEvents(bytes)
@@ -1319,7 +1328,7 @@ async function replaceMissingAttachments(file) {
         }
       }
     }
-    if (missing > 0) await writeFile(file, encodeSessionEvents(events))
+    if (missing > 0) await writeFile(file, encodeSessionEvents(events, compression))
     return missing
   } catch {
     return 0
@@ -1475,8 +1484,8 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
         await mkdir(dirname(target), { recursive: true })
         await copyFile(entry.sourceFile, target)
         const copiedAttachments = await copyAttachmentTree(join(dirname(entry.sourceFile), 'attachments'))
-        if (await repairSessionFile(target, synthetic)) repairedSources.push(entry.sourceFile)
-        const missingAttachments = await replaceMissingAttachments(target)
+        if (await repairSessionFile(target, synthetic, compression)) repairedSources.push(entry.sourceFile)
+        const missingAttachments = await replaceMissingAttachments(target, compression)
         attachmentsCopied += copiedAttachments
         attachmentsMissing += missingAttachments
         let workspace
@@ -1524,8 +1533,8 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
         try {
           await copyFile(entry.sourceFile, entry.existingPath)
           copiedAttachments = await copyAttachmentTree(join(dirname(entry.sourceFile), 'attachments'))
-          if (await repairSessionFile(entry.existingPath, synthetic)) repairedSources.push(entry.sourceFile)
-          missingAttachments = await replaceMissingAttachments(entry.existingPath)
+          if (await repairSessionFile(entry.existingPath, synthetic, compression)) repairedSources.push(entry.sourceFile)
+          missingAttachments = await replaceMissingAttachments(entry.existingPath, compression)
           attachmentsCopied += copiedAttachments
           attachmentsMissing += missingAttachments
         } catch (error) {
@@ -1765,7 +1774,8 @@ export function apply(ctx, config) {
         for (const file of files) {
           try {
             const bytes = await readFile(file)
-            const next = repairSessionLog(bytes, synthetic)
+            const compression = file.endsWith('.jsonl.zstd') ? 'zstd' : 'none'
+            const next = repairSessionLog(bytes, synthetic, compression)
             if (next === bytes) {
               results.push({ file, repaired: false })
               continue
