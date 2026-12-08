@@ -142,6 +142,7 @@ window.__ModuleLoader__.load({
         'sort.byActivity': 'By session activity',
         'sort.applying': 'Reordering…',
         'sort.manual': 'Manual (no auto sort)',
+        'sort.noteTree': '"Workspace tree" grouping keeps its own sidebar order inside DSH; changes may need a page reload.',
         'tabs.untitled': 'Session',
         'tabs.close': 'Close tab',
         'tabs.offline': 'Workspace directory is missing; this tab cannot be opened',
@@ -263,6 +264,7 @@ window.__ModuleLoader__.load({
         'sort.byActivity': '按会话活跃度',
         'sort.applying': '正在调整…',
         'sort.manual': '手动（不自动排序）',
+        'sort.noteTree': '「按工作区树」分组时，侧栏顺序由 DSH 客户端自行维护，调整后可能需要重新加载页面。',
         'tabs.untitled': '会话',
         'tabs.close': '关闭标签页',
         'tabs.offline': '工作区目录不存在，无法打开该标签页',
@@ -1896,7 +1898,8 @@ window.__ModuleLoader__.load({
             option('title', tr('sort.byName')),
             option('activity', tr('sort.byActivity')),
             option('manual', tr('sort.manual')),
-            snapshot.busy ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('sort.applying')) : null),
+            snapshot.busy ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('sort.applying')) : null,
+            h('p', { className: 'lmw-note lmw-note-flush' }, tr('sort.noteTree'))),
           h('div', { className: 'lmw-footbar' },
             h('button', { type: 'button', className: 'lmw-button', onClick: () => store.close() }, tr('dialog.close')))))
     }
