@@ -1339,7 +1339,7 @@ function resolveExportTarget(rawPath, projectDir, sessionDir) {
 }
 
 /** Export the selected sessions (log plus referenced attachments). */
-async function exportSessions(ctx, rawPath, requestedIds) {
+async function exportSessions(ctx, rawPath, requestedIds, includeAttachments = true) {
   if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
     return { status: 400, payload: { ok: false, error: { code: 'no-path', message: '请选择导出目录' } } }
   }
@@ -1367,7 +1367,7 @@ async function exportSessions(ctx, rawPath, requestedIds) {
       const targetDir = resolveExportTarget(root, projectDir, sessionDir)
       await mkdir(targetDir, { recursive: true })
       await copyFile(source, join(targetDir, basename(source)))
-      const referenced = collectAttachmentIds(await readFile(source))
+      const referenced = includeAttachments ? collectAttachmentIds(await readFile(source)) : new Set()
       let copied = 0
       let missing = 0
       for (const attachmentId of referenced) {
@@ -1401,7 +1401,7 @@ async function exportSessions(ctx, rawPath, requestedIds) {
       ok: true,
       root,
       results,
-      counts: { exported, failed: results.length - exported, attachments, missingAttachments },
+      counts: { exported, failed: results.length - exported, attachments, missingAttachments, attachmentsSkipped: !includeAttachments },
       generatedAt: new Date().toISOString(),
     },
   }
@@ -1805,7 +1805,7 @@ export function apply(ctx, config) {
         return
       }
       try {
-        const result = await exportSessions(ctx, body.value?.path, body.value?.sessionIds)
+        const result = await exportSessions(ctx, body.value?.path, body.value?.sessionIds, body.value?.attachments !== false)
         sendJson(res, result.status, result.payload)
       } catch (error) {
         internalFailure(res, error, 'session export')

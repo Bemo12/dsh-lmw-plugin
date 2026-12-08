@@ -142,6 +142,8 @@ window.__ModuleLoader__.load({
         'export.missing': '{n} attachment(s) were missing from the local store and were not exported.',
         'export.attachmentsNote': 'An attachments folder was created inside each exported session directory.',
         'export.noSessions': 'No sessions to export.',
+        'export.includeAttachments': 'Also export referenced attachments (recommended)',
+        'export.attachmentsSkipped': 'Attachments were not exported; another machine will replace them with placeholders.',
         'import.error.noPath': 'Enter a directory first',
         'import.error.scan': 'Scan failed: {message}',
         'import.error.apply': 'Import failed: {message}',
@@ -280,6 +282,8 @@ window.__ModuleLoader__.load({
         'export.missing': '{n} 个附件在本机仓库缺失，未能导出。',
         'export.attachmentsNote': '已在每个导出的会话目录内创建附件仓库文件夹。',
         'export.noSessions': '没有可导出的会话。',
+        'export.includeAttachments': '同时导出引用的附件（推荐）',
+        'export.attachmentsSkipped': '未导出附件；在其他机器导入时，缺失的图片会以占位文本替代。',
         'import.error.noPath': '请填写目录',
         'import.error.scan': '识别失败：{message}',
         'import.error.apply': '添加失败：{message}',
@@ -1202,7 +1206,7 @@ window.__ModuleLoader__.load({
     const EMPTY_SNAPSHOT = () => ({})
 
     function createExportStore() {
-      let snapshot = { open: false, path: '', selected: [], busy: false, result: null, error: null }
+      let snapshot = { open: false, path: '', selected: [], includeAttachments: true, busy: false, result: null, error: null }
       const listeners = new Set()
       const publish = (patch) => {
         snapshot = { ...snapshot, ...patch }
@@ -1217,6 +1221,7 @@ window.__ModuleLoader__.load({
       const open = () => publish({ open: true, error: null, result: null })
       const close = () => publish({ open: false, result: null, error: null })
       const setPath = (path) => publish({ path })
+      const setAttachments = (includeAttachments) => publish({ includeAttachments })
       const toggle = (id) => {
         const set = new Set(snapshot.selected)
         if (set.has(id)) set.delete(id)
@@ -1234,6 +1239,7 @@ window.__ModuleLoader__.load({
           const data = await requestJson('POST', 'export', {
             path: snapshot.path.trim(),
             sessionIds: snapshot.selected,
+            attachments: snapshot.includeAttachments,
           })
           publish({ busy: false, result: data })
           return data
@@ -1253,6 +1259,7 @@ window.__ModuleLoader__.load({
         open,
         close,
         setPath,
+        setAttachments,
         toggle,
         apply,
       }
@@ -1287,8 +1294,12 @@ window.__ModuleLoader__.load({
         const title = typeof raw === 'string'
           ? raw
           : (typeof raw?.title === 'string' ? raw.title : String(item?.id ?? ''))
-        return { id: String(item?.id ?? ''), title }
-      }).filter((item) => item.id.length > 0).sort((a, b) => a.title.localeCompare(b.title))
+        return {
+          id: String(item?.id ?? ''),
+          title,
+          updatedAt: typeof item?.updatedAt === 'number' ? item.updatedAt : 0,
+        }
+      }).filter((item) => item.id.length > 0).sort((a, b) => (b.updatedAt - a.updatedAt) || a.title.localeCompare(b.title))
       const selected = new Set(snapshot.selected)
       const result = snapshot.result
       return h('div', {
@@ -1313,6 +1324,13 @@ window.__ModuleLoader__.load({
                 placeholder: tr('export.pathPlaceholder'),
                 onChange: (event) => store.setPath(event.target.value),
               })),
+            h('label', { className: 'lmw-import-path' },
+              h('input', {
+                type: 'checkbox',
+                checked: snapshot.includeAttachments !== false,
+                onChange: (event) => store.setAttachments(event.target.checked),
+              }),
+              h('span', { className: 'lmw-import-label' }, tr('export.includeAttachments'))),
             items.length === 0
               ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.noSessions'))
               : h('div', { className: 'lmw-import-scroll' },
@@ -1338,6 +1356,9 @@ window.__ModuleLoader__.load({
                 })),
                 (result.counts?.missingAttachments ?? 0) > 0
                   ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.missing', { n: result.counts.missingAttachments }))
+                  : null,
+                result.counts?.attachmentsSkipped === true
+                  ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.attachmentsSkipped'))
                   : null,
                 h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.attachmentsNote')))
               : null),
