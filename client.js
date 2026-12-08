@@ -1608,6 +1608,17 @@ window.__ModuleLoader__.load({
     )
 
     const SORT_STORAGE_KEY = 'lmw.workspaceSortMode'
+    const VIEW_STORAGE_KEY = 'dsh.workspace.view.v5'
+
+    /** The sidebar stores its grouping choice with the rest of the view state. */
+    function readGroupIsTree() {
+      try {
+        const view = JSON.parse(window.localStorage.getItem(VIEW_STORAGE_KEY) ?? 'null')
+        return view?.groupBy === 'workspace-tree'
+      } catch {
+        return false
+      }
+    }
     const SORT_MODES = ['path', 'title', 'activity']
 
     function readStoredSortMode() {
@@ -1645,7 +1656,7 @@ window.__ModuleLoader__.load({
         }
         publish({ busy: true, error: null })
         try {
-          const result = await requestJson('POST', 'workspaces/sort', { mode })
+          const result = await requestJson('POST', 'workspaces/sort', { mode, tree: readGroupIsTree() })
           try {
             window.localStorage.setItem(SORT_STORAGE_KEY, mode)
           } catch {
@@ -1663,7 +1674,7 @@ window.__ModuleLoader__.load({
         const mode = snapshot.mode
         if (mode === null) return
         try {
-          const result = await requestJson('POST', 'workspaces/sort', { mode })
+          const result = await requestJson('POST', 'workspaces/sort', { mode, tree: readGroupIsTree() })
           document.body.setAttribute('data-lmw-sort', JSON.stringify({ mode, auto: true, at: Date.now(), order: result?.order ?? [] }))
         } catch (error) {
           document.body.setAttribute('data-lmw-sort', JSON.stringify({ mode, auto: true, at: Date.now(), error: messageOf(error) }))

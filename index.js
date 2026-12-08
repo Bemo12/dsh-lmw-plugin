@@ -1093,10 +1093,14 @@ function subtreeActivity(workspaces, own) {
 }
 
 /** Order workspaces by path, title, or latest session activity, then persist via insertBefore. */
-async function sortWorkspaceOrder(ctx, mode) {
+async function sortWorkspaceOrder(ctx, mode, tree = false) {
   const workspaces = ctx.workspaceRegistry.list()
   const ownActivity = mode === 'activity' ? await workspaceActivity(ctx) : undefined
-  const activity = mode === 'activity' ? subtreeActivity(workspaces, ownActivity) : undefined
+  // Tree grouping ranks a parent by its whole subtree; flat workspace grouping
+  // ranks each workspace by its own newest Session.
+  const activity = mode === 'activity'
+    ? (tree ? subtreeActivity(workspaces, ownActivity) : ownActivity)
+    : undefined
   const compare = (left, right) => {
     if (mode === 'activity') {
       const a = activity?.get(String(left.id)) ?? 0
@@ -1479,7 +1483,7 @@ export function apply(ctx, config) {
         return
       }
       try {
-        const order = await sortWorkspaceOrder(ctx, mode)
+        const order = await sortWorkspaceOrder(ctx, mode, body.value?.tree === true)
         sendJson(res, 200, { ok: true, mode, order })
       } catch (error) {
         internalFailure(res, error, 'workspace sort')
