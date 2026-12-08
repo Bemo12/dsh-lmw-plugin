@@ -1324,6 +1324,7 @@ window.__ModuleLoader__.load({
               h('svg', { width: 14, height: 14, viewBox: '0 0 14 14', 'aria-hidden': 'true' },
                 h('path', { d: 'M3 3l8 8M11 3l-8 8', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linecap': 'round' })))),
           h('div', { className: 'lmw-body' },
+            result === null ? h('div', { className: 'lmw-export-form' },
             h('div', { className: 'lmw-import-path' },
               h('label', { className: 'lmw-import-label' }, tr('export.pathLabel')),
               h('input', {
@@ -1372,6 +1373,7 @@ window.__ModuleLoader__.load({
             snapshot.error !== null && snapshot.error !== undefined
               ? h('p', { className: 'lmw-error' }, snapshot.error === 'no-sessions' ? tr('export.noSessions') : snapshot.error)
               : null,
+            ) : null,
             result !== null
               ? h('div', { className: 'lmw-result' },
                 h('div', { className: 'lmw-result-title lmw-ok' }, tr('export.result')),
@@ -2633,6 +2635,7 @@ window.__ModuleLoader__.load({
       '.lmw-session{min-width:0}',
       '.lmw-groups{display:flex;flex-direction:column;gap:12px}',
       '.lmw-note-block{display:flex;flex-direction:column;gap:6px;margin-top:6px}',
+      '.lmw-export-form{display:flex;flex-direction:column;gap:8px;min-height:0}',
       '.lmw-session-label{display:flex;align-items:center;gap:8px;min-height:26px;padding:2px 6px;border-radius:6px;cursor:pointer}',
       '.lmw-session-label:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2))}',
       '.lmw-session-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
