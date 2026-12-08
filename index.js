@@ -14,10 +14,10 @@
  * @module dsh-lmw-plugin
  */
 
-import { copyFile, mkdir, open, readdir, realpath, rm, stat } from 'node:fs/promises'
+import { copyFile, mkdir, open, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { zstdDecompressSync } from 'node:zlib'
+import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import {
   assignedSessionIds, collectUnassigned, normalizeRequestedIds, planAssignment, SCAN_DEFAULTS,
 } from './src/scan.js'
@@ -1157,6 +1157,87 @@ async function warmOneSession(ctx, id, settings) {
   }
 }
 
+const SURFACE_TYPES = new Set(['user/message', 'assistant/message', 'tool/result', 'system/message'])
+
+/** Decode a stored session log into its JSON events. */
+function decodeSessionEvents(buffer) {
+  const events = []
+  for (const range of scanZstdFrameRanges(buffer)) {
+    const text = zstdDecompressSync(buffer.subarray(range.start, range.end)).toString('utf8')
+    for (const line of text.split('\n')) {
+      if (line.trim().length === 0) continue
+      events.push(JSON.parse(line))
+    }
+  }
+  return events
+}
+
+/** Encode events like the JSONL backend: a header-only checksummed frame, then one frame per event. */
+function encodeSessionEvents(events) {
+  const options = { params: { [constants.ZSTD_c_checksumFlag]: 1 } }
+  const frame = (event) => zstdCompressSync(Buffer.from(`${JSON.stringify(event)}\n`, 'utf8'), options)
+  return Buffer.concat([frame(events[0]), ...events.slice(1).map(frame)])
+}
+
+/**
+ * Current DSH readers reject a `system/message` that follows surface content
+ * when no protected system head opened the surface. Logs produced by older
+ * builds or converted from other harnesses can lack that head; when the log
+ * still carries a system message, insert it (with renumbered seq references)
+ * so the session opens here.
+ * @param {Buffer} buffer - stored log bytes.
+ * @returns {Buffer} the repaired log, or the original buffer when no repair is needed.
+ */
+function repairSessionLog(buffer) {
+  let events
+  try {
+    events = decodeSessionEvents(buffer)
+  } catch {
+    return buffer
+  }
+  if (events.length < 2 || events[0]?.type !== 'session') return buffer
+  const firstSurface = events.find((event) => SURFACE_TYPES.has(event.type))
+  if (firstSurface === undefined) return buffer
+  if (firstSurface.type === 'system/message' && firstSurface.surfaceOp === 'append') return buffer
+  const template = [...events].reverse().find((event) => event.type === 'system/message')
+  if (template === undefined) return buffer
+  const head = JSON.parse(JSON.stringify(template))
+  head.seq = firstSurface.seq
+  head.time = firstSurface.time
+  head.surfaceOp = 'append'
+  if (head.data !== undefined) {
+    head.data.turn = firstSurface.data?.turn ?? 1
+    head.data.step = firstSurface.data?.step ?? 1
+  }
+  const insertIndex = events.indexOf(firstSurface)
+  events.splice(insertIndex, 0, head)
+  for (let index = insertIndex + 1; index < events.length; index += 1) {
+    if (typeof events[index].seq === 'number') events[index].seq += 1
+  }
+  const shift = (value) => (typeof value === 'number' && value >= head.seq ? value + 1 : value)
+  for (const event of events) {
+    const data = event.data
+    if (data === undefined || typeof data !== 'object') continue
+    if (Array.isArray(data.sourceEventSeqs)) data.sourceEventSeqs = data.sourceEventSeqs.map(shift)
+    if (Array.isArray(data.messageSeqs)) data.messageSeqs = data.messageSeqs.map(shift)
+    if (typeof data.throughSeq === 'number') data.throughSeq = shift(data.throughSeq)
+  }
+  return encodeSessionEvents(events)
+}
+
+/** Repair one copied session file in place; returns whether it changed. */
+async function repairSessionFile(file) {
+  try {
+    const bytes = await readFile(file)
+    const repaired = repairSessionLog(bytes)
+    if (repaired === bytes) return false
+    await writeFile(file, repaired)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Copy the selected sessions into the DSH session root, replacing identical
  * ones (guarded by a backup) and assigning new ones through the workspace
@@ -1194,6 +1275,7 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
         const target = targetSessionPath(root, entry.cwd, id, compression)
         await mkdir(dirname(target), { recursive: true })
         await copyFile(entry.sourceFile, target)
+        await repairSessionFile(target)
         let workspace
         if (typeof entry.cwd === 'string' && entry.cwd.length > 0) {
           try {
@@ -1234,6 +1316,7 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
         await copyFile(entry.existingPath, backup)
         try {
           await copyFile(entry.sourceFile, entry.existingPath)
+          await repairSessionFile(entry.existingPath)
         } catch (error) {
           try {
             await copyFile(backup, entry.existingPath)
