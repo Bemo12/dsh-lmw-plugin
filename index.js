@@ -16,7 +16,7 @@
 
 import { copyFile, mkdir, open, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import {
   assignedSessionIds, collectUnassigned, normalizeRequestedIds, planAssignment, SCAN_DEFAULTS,
@@ -36,6 +36,7 @@ const SKILLS_PATH = '/lmw-plugin/skills'
 const IMPORT_SCAN_PATH = '/lmw-plugin/import/scan'
 const IMPORT_APPLY_PATH = '/lmw-plugin/import/apply'
 const IMPORT_REPAIR_PATH = '/lmw-plugin/import/repair-source'
+const EXPORT_PATH = '/lmw-plugin/export'
 const WORKSPACE_STATUS_PATH = '/lmw-plugin/workspaces/status'
 const WORKSPACE_SORT_PATH = '/lmw-plugin/workspaces/sort'
 const TITLES_PATH = '/lmw-plugin/titles'
@@ -1243,6 +1244,169 @@ async function repairSessionFile(file, synthetic) {
   }
 }
 
+/** Local content-addressed attachment store root. */
+function attachmentsRoot() {
+  return join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'attachments', 'v1', 'objects')
+}
+
+/** Every sha256 attachment id referenced by a stored log. */
+function collectAttachmentIds(buffer) {
+  const ids = new Set()
+  try {
+    for (const event of decodeSessionEvents(buffer)) {
+      const text = JSON.stringify(event)
+      for (const match of text.matchAll(/sha256:[0-9a-f]{64}/g)) ids.add(match[0])
+    }
+  } catch {
+    // An undecodable log has no resolvable attachments.
+  }
+  return ids
+}
+
+function attachmentPath(root, id) {
+  const hex = id.slice('sha256:'.length)
+  return join(root, hex.slice(0, 2), hex)
+}
+
+/** Copy the export attachment tree (v1/objects) into the local store. */
+async function copyAttachmentTree(sourceRoot) {
+  const objects = join(sourceRoot, 'v1', 'objects')
+  if (!(await isDirectory(objects))) return 0
+  let copied = 0
+  const walk = async (dir) => {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        await walk(full)
+        continue
+      }
+      const relative = full.slice(objects.length + 1)
+      const target = join(attachmentsRoot(), relative)
+      await mkdir(dirname(target), { recursive: true })
+      try {
+        await copyFile(full, target)
+      } catch {
+        continue
+      }
+      copied += 1
+    }
+  }
+  await walk(objects)
+  return copied
+}
+
+/** Replace image items whose attachment object is missing; returns the count. */
+async function replaceMissingAttachments(file) {
+  try {
+    const bytes = await readFile(file)
+    const events = decodeSessionEvents(bytes)
+    let missing = 0
+    for (const event of events) {
+      const message = event.data?.message
+      const content = event.data?.content ?? message?.content
+      if (!Array.isArray(content)) continue
+      for (let index = 0; index < content.length; index += 1) {
+        const item = content[index]
+        if (item?.type !== 'image') continue
+        const id = item.attachment?.attachmentId
+        if (typeof id !== 'string' || !id.startsWith('sha256:')) continue
+        try {
+          await stat(attachmentPath(attachmentsRoot(), id))
+        } catch {
+          const name = item.attachment?.name ?? id
+          content[index] = { type: 'text', text: `[image attachment omitted: ${name}]` }
+          missing += 1
+        }
+      }
+    }
+    if (missing > 0) await writeFile(file, encodeSessionEvents(events))
+    return missing
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * Resolve the export target for one session from the selected root. A root that
+ * is already a Session directory receives the log directly; a project directory
+ * receives a session child; a sessions root receives project/session children.
+ */
+function resolveExportTarget(rawPath, projectDir, sessionDir) {
+  const base = basename(rawPath)
+  if (base.startsWith('session-')) return rawPath
+  if (base.startsWith('--') && base.endsWith('--')) return join(rawPath, sessionDir)
+  return join(rawPath, projectDir, sessionDir)
+}
+
+/** Export the selected sessions (log plus referenced attachments). */
+async function exportSessions(ctx, rawPath, requestedIds) {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+    return { status: 400, payload: { ok: false, error: { code: 'no-path', message: '请选择导出目录' } } }
+  }
+  const ids = normalizeRequestedIds(requestedIds, 100)
+  if (ids.length === 0) {
+    return { status: 400, payload: { ok: false, error: { code: 'no-sessions', message: '未选择要导出的会话' } } }
+  }
+  const root = resolve(rawPath.trim())
+  const list = await ctx.sessionPersistence.list()
+  const byId = new Map(list.map((snapshot) => [String(snapshot.header.id), snapshot]))
+  const results = []
+  let exported = 0
+  let attachments = 0
+  let missingAttachments = 0
+  for (const id of ids) {
+    const snapshot = byId.get(id)
+    const source = snapshot?.location?.path
+    if (typeof source !== 'string') {
+      results.push({ sessionId: id, action: 'failed', message: '找不到该会话的日志文件' })
+      continue
+    }
+    try {
+      const projectDir = basename(dirname(dirname(source)))
+      const sessionDir = basename(dirname(source))
+      const targetDir = resolveExportTarget(root, projectDir, sessionDir)
+      await mkdir(targetDir, { recursive: true })
+      await copyFile(source, join(targetDir, basename(source)))
+      const referenced = collectAttachmentIds(await readFile(source))
+      let copied = 0
+      let missing = 0
+      for (const attachmentId of referenced) {
+        const from = attachmentPath(attachmentsRoot(), attachmentId)
+        const to = join(targetDir, 'attachments', 'v1', 'objects', attachmentId.slice(7, 9), attachmentId.slice(7))
+        try {
+          await mkdir(dirname(to), { recursive: true })
+          await copyFile(from, to)
+          copied += 1
+        } catch {
+          missing += 1
+        }
+      }
+      exported += 1
+      attachments += copied
+      missingAttachments += missing
+      results.push({
+        sessionId: id,
+        action: 'exported',
+        target: targetDir,
+        attachments: copied,
+        missing,
+      })
+    } catch (error) {
+      results.push({ sessionId: id, action: 'failed', message: errorMessage(error) })
+    }
+  }
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      root,
+      results,
+      counts: { exported, failed: results.length - exported, attachments, missingAttachments },
+      generatedAt: new Date().toISOString(),
+    },
+  }
+}
+
 /** Reuse the current build's own system prompt as a synthetic head. */
 let SYSTEM_HEAD_TEMPLATE
 async function systemHeadTemplate(ctx) {
@@ -1296,6 +1460,8 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
   let replaced = 0
   let failed = 0
   let skipped = 0
+  let attachmentsCopied = 0
+  let attachmentsMissing = 0
   for (const id of ids) {
     const entry = byId.get(id)
     if (entry === undefined) {
@@ -1308,7 +1474,11 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
         const target = targetSessionPath(root, entry.cwd, id, compression)
         await mkdir(dirname(target), { recursive: true })
         await copyFile(entry.sourceFile, target)
+        const copiedAttachments = await copyAttachmentTree(join(dirname(entry.sourceFile), 'attachments'))
         if (await repairSessionFile(target, synthetic)) repairedSources.push(entry.sourceFile)
+        const missingAttachments = await replaceMissingAttachments(target)
+        attachmentsCopied += copiedAttachments
+        attachmentsMissing += missingAttachments
         let workspace
         if (typeof entry.cwd === 'string' && entry.cwd.length > 0) {
           try {
@@ -1326,6 +1496,8 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
           sessionId: id,
           action: 'added',
           cwd: entry.cwd,
+          attachments: copiedAttachments,
+          missingAttachments,
           workspace: workspace === undefined
             ? undefined
             : { workspaceId: workspace.id, path: workspace.path, title: workspace.title },
@@ -1345,11 +1517,17 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
         continue
       }
       const backup = `${entry.existingPath}.lmw-bak`
+      let copiedAttachments = 0
+      let missingAttachments = 0
       try {
         await copyFile(entry.existingPath, backup)
         try {
           await copyFile(entry.sourceFile, entry.existingPath)
+          copiedAttachments = await copyAttachmentTree(join(dirname(entry.sourceFile), 'attachments'))
           if (await repairSessionFile(entry.existingPath, synthetic)) repairedSources.push(entry.sourceFile)
+          missingAttachments = await replaceMissingAttachments(entry.existingPath)
+          attachmentsCopied += copiedAttachments
+          attachmentsMissing += missingAttachments
         } catch (error) {
           try {
             await copyFile(backup, entry.existingPath)
@@ -1359,7 +1537,7 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
           throw error
         }
         await warmOneSession(ctx, id, settings)
-        results.push({ sessionId: id, action: 'replaced', cwd: entry.cwd })
+        results.push({ sessionId: id, action: 'replaced', cwd: entry.cwd, attachments: copiedAttachments, missingAttachments })
         replaced += 1
       } catch (error) {
         results.push({ sessionId: id, action: 'failed', message: errorMessage(error) })
@@ -1380,7 +1558,7 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
       source: scan.payload.source,
       results,
       repairedSources,
-      counts: { added, replaced, failed, skipped },
+      counts: { added, replaced, failed, skipped, attachments: attachmentsCopied, missingAttachments: attachmentsMissing },
       generatedAt: new Date().toISOString(),
     },
   }
@@ -1607,6 +1785,33 @@ export function apply(ctx, config) {
       }
     },
   }), `lmw-plugin: POST ${IMPORT_REPAIR_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: EXPORT_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res, 'POST')
+        return
+      }
+      if (!isJsonRequest(req)) {
+        sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: 'content-type must be application/json' } })
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: { code: 'bad-body', message: 'the request body was rejected' } })
+        return
+      }
+      try {
+        const result = await exportSessions(ctx, body.value?.path, body.value?.sessionIds)
+        sendJson(res, result.status, result.payload)
+      } catch (error) {
+        internalFailure(res, error, 'session export')
+      }
+    },
+  }), `lmw-plugin: POST ${EXPORT_PATH}`)
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',

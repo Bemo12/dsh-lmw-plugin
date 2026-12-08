@@ -130,6 +130,18 @@ window.__ModuleLoader__.load({
         'import.repair.source': 'Repair source files',
         'import.repair.skip': 'Keep source unchanged',
         'import.repair.done': 'Source repair: {repaired} repaired, {failed} failed',
+        'import.attachments': 'Attachments: {attachments} copied, {missing} missing.',
+        'export.footer': 'Export sessions',
+        'export.title': 'Export sessions',
+        'export.hint': 'Pick sessions and a directory; each session exports its log plus its attachments folder.',
+        'export.pathLabel': 'Directory',
+        'export.pathPlaceholder': 'e.g. X:/AI/_Agent/DSH/_Sessions',
+        'export.run': 'Export',
+        'export.result': 'Export result',
+        'export.done': 'Exported {exported} session(s); {attachments} attachment(s) copied.',
+        'export.missing': '{n} attachment(s) were missing from the local store and were not exported.',
+        'export.attachmentsNote': 'An attachments folder was created inside each exported session directory.',
+        'export.noSessions': 'No sessions to export.',
         'import.error.noPath': 'Enter a directory first',
         'import.error.scan': 'Scan failed: {message}',
         'import.error.apply': 'Import failed: {message}',
@@ -256,6 +268,18 @@ window.__ModuleLoader__.load({
         'import.repair.source': '修正源文件',
         'import.repair.skip': '保持源文件不变',
         'import.repair.done': '源文件修复：成功 {repaired} 个，失败 {failed} 个',
+        'import.attachments': '附件：复制 {attachments} 个，缺失 {missing} 个。',
+        'export.footer': '导出会话',
+        'export.title': '导出会话',
+        'export.hint': '选择会话与导出目录；每个会话会连同附件仓库一起导出。',
+        'export.pathLabel': '导出目录',
+        'export.pathPlaceholder': '例如 X:/AI/_Agent/DSH/_Sessions',
+        'export.run': '导出',
+        'export.result': '导出结果',
+        'export.done': '已导出 {exported} 个会话，复制附件 {attachments} 个。',
+        'export.missing': '{n} 个附件在本机仓库缺失，未能导出。',
+        'export.attachmentsNote': '已在每个导出的会话目录内创建附件仓库文件夹。',
+        'export.noSessions': '没有可导出的会话。',
         'import.error.noPath': '请填写目录',
         'import.error.scan': '识别失败：{message}',
         'import.error.apply': '添加失败：{message}',
@@ -1174,8 +1198,161 @@ window.__ModuleLoader__.load({
     }
 
     /** The three feature entries live in the sidebar panel list's More menu. */
+    const EMPTY_SUBSCRIBE = () => () => {}
+    const EMPTY_SNAPSHOT = () => ({})
+
+    function createExportStore() {
+      let snapshot = { open: false, path: '', selected: [], busy: false, result: null, error: null }
+      const listeners = new Set()
+      const publish = (patch) => {
+        snapshot = { ...snapshot, ...patch }
+        for (const listener of [...listeners]) {
+          try {
+            listener()
+          } catch (error) {
+            console.error('[lmw-plugin] export listener failed:', error)
+          }
+        }
+      }
+      const open = () => publish({ open: true, error: null, result: null })
+      const close = () => publish({ open: false, result: null, error: null })
+      const setPath = (path) => publish({ path })
+      const toggle = (id) => {
+        const set = new Set(snapshot.selected)
+        if (set.has(id)) set.delete(id)
+        else set.add(id)
+        publish({ selected: [...set] })
+      }
+      const apply = async () => {
+        if (snapshot.busy) return null
+        if (snapshot.selected.length === 0) {
+          publish({ error: 'no-sessions' })
+          return null
+        }
+        publish({ busy: true, error: null, result: null })
+        try {
+          const data = await requestJson('POST', 'export', {
+            path: snapshot.path.trim(),
+            sessionIds: snapshot.selected,
+          })
+          publish({ busy: false, result: data })
+          return data
+        } catch (error) {
+          publish({ busy: false, error: messageOf(error) })
+          return null
+        }
+      }
+      return {
+        getSnapshot: () => snapshot,
+        subscribe: (listener) => {
+          listeners.add(listener)
+          return () => {
+            listeners.delete(listener)
+          }
+        },
+        open,
+        close,
+        setPath,
+        toggle,
+        apply,
+      }
+    }
+
+    function ExportDialog(props) {
+      const { store, sessions } = props
+      const tr = makeT(props.translate ?? props.t)
+      const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot)
+      const list = useSyncExternalStore(sessions?.subscribe ?? EMPTY_SUBSCRIBE, sessions?.getSnapshot ?? EMPTY_SNAPSHOT)
+      const dialogRef = useRef(null)
+      useEffect(() => {
+        if (!snapshot.open) return undefined
+        const timer = window.setTimeout(() => {
+          dialogRef.current?.querySelector('[data-lmw-autofocus]')?.focus()
+        }, 40)
+        return () => window.clearTimeout(timer)
+      }, [snapshot.open])
+      useEffect(() => {
+        if (!snapshot.open) return undefined
+        const onKeyDown = (event) => {
+          if (event.key !== 'Escape') return
+          event.stopPropagation()
+          store.close()
+        }
+        document.addEventListener('keydown', onKeyDown, true)
+        return () => document.removeEventListener('keydown', onKeyDown, true)
+      }, [snapshot.open, store])
+      if (!snapshot.open) return null
+      const items = Object.values(list?.byId ?? {}).map((item) => {
+        const raw = item?.title
+        const title = typeof raw === 'string'
+          ? raw
+          : (typeof raw?.title === 'string' ? raw.title : String(item?.id ?? ''))
+        return { id: String(item?.id ?? ''), title }
+      }).filter((item) => item.id.length > 0).sort((a, b) => a.title.localeCompare(b.title))
+      const selected = new Set(snapshot.selected)
+      const result = snapshot.result
+      return h('div', {
+        className: 'lmw-backdrop',
+        onMouseDown: (event) => { if (event.target === event.currentTarget) store.close() },
+      },
+        h('section', { ref: dialogRef, className: 'lmw-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': tr('export.title') },
+          h('header', { className: 'lmw-header' },
+            h('div', { className: 'lmw-header-text' },
+              h('div', { className: 'lmw-title' }, tr('export.title')),
+              h('div', { className: 'lmw-subtitle' }, tr('export.hint'))),
+            h('button', { type: 'button', className: 'lmw-close', 'aria-label': tr('dialog.close'), onClick: () => store.close() },
+              h('svg', { width: 14, height: 14, viewBox: '0 0 14 14', 'aria-hidden': 'true' },
+                h('path', { d: 'M3 3l8 8M11 3l-8 8', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linecap': 'round' })))),
+          h('div', { className: 'lmw-body' },
+            h('div', { className: 'lmw-import-path' },
+              h('label', { className: 'lmw-import-label' }, tr('export.pathLabel')),
+              h('input', {
+                className: 'lmw-input',
+                'data-lmw-autofocus': true,
+                value: snapshot.path,
+                placeholder: tr('export.pathPlaceholder'),
+                onChange: (event) => store.setPath(event.target.value),
+              })),
+            items.length === 0
+              ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.noSessions'))
+              : h('div', { className: 'lmw-import-scroll' },
+                h('ul', { className: 'lmw-import-entries' }, items.map((item) => h('li', { className: 'lmw-entry', key: item.id },
+                  h('label', { className: 'lmw-entry-label' },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: selected.has(item.id),
+                      onChange: () => store.toggle(item.id),
+                    }),
+                    h('span', { className: 'lmw-entry-main' },
+                      h('span', { className: 'lmw-entry-title' }, item.title),
+                      h('span', { className: 'lmw-entry-meta' }, item.id))))))),
+            snapshot.error !== null && snapshot.error !== undefined
+              ? h('p', { className: 'lmw-error' }, snapshot.error === 'no-sessions' ? tr('export.noSessions') : snapshot.error)
+              : null,
+            result !== null
+              ? h('div', { className: 'lmw-result' },
+                h('div', { className: 'lmw-result-title lmw-ok' }, tr('export.result')),
+                h('p', { className: 'lmw-result-text' }, tr('export.done', {
+                  exported: result.counts?.exported ?? 0,
+                  attachments: result.counts?.attachments ?? 0,
+                })),
+                (result.counts?.missingAttachments ?? 0) > 0
+                  ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.missing', { n: result.counts.missingAttachments }))
+                  : null,
+                h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.attachmentsNote')))
+              : null),
+          h('div', { className: 'lmw-footbar' },
+            h('button', { type: 'button', className: 'lmw-button', onClick: () => store.close() }, tr('action.cancel')),
+            h('button', {
+              type: 'button',
+              className: 'lmw-button lmw-primary',
+              disabled: snapshot.busy === true || snapshot.selected.length === 0,
+              onClick: () => { void store.apply() },
+            }, snapshot.busy === true ? tr('import.applying') : tr('export.run')))))
+    }
+
     function LmwMenuActions(props) {
-      const { onDismiss, store, importStore, sortStore } = props
+      const { onDismiss, store, importStore, sortStore, exportStore } = props
       const tr = makeT(props.translate ?? props.t)
       const row = (key, glyph, label, run) => h('button', {
         type: 'button',
@@ -1193,6 +1370,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'lmw-menu-group' },
         row('assign', GLYPH, tr('footer.label'), () => store.open('assign')),
         row('import', IMPORT_GLYPH, tr('import.footer'), () => importStore.open()),
+        row('export', '⇪', tr('export.footer'), () => exportStore.open()),
         row('sort', SORT_GLYPH, tr('sort.footer'), () => sortStore.open()))
     }
 
@@ -1470,6 +1648,10 @@ window.__ModuleLoader__.load({
               failed: counts.failed ?? 0,
               skipped: counts.skipped ?? 0,
             })),
+          h('p', { className: 'lmw-result-text' }, tr('import.attachments', {
+            attachments: counts.attachments ?? 0,
+            missing: counts.missingAttachments ?? 0,
+          })),
           list.length > 0
             ? h('ul', { className: 'lmw-list' }, list.map((entry, index) => h(
               'li',
@@ -2581,12 +2763,14 @@ window.__ModuleLoader__.load({
           inject: () => ({ store, importStore, sortStore, translate: t }),
         }, FooterActionsPanel))
 
+        const exportStore = createExportStore()
+
         ctx.slots.inject('sidebar.panellist.actions', () => ctx.slots.register({
           name: 'sidebar.panellist.actions',
           id: 'lmw-actions',
           order: 100,
           locale: NS,
-          inject: () => ({ store, importStore, sortStore, translate: t }),
+          inject: () => ({ store, importStore, sortStore, exportStore, translate: t }),
         }, LmwMenuActions))
 
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
@@ -2610,6 +2794,14 @@ window.__ModuleLoader__.load({
               : undefined,
           }),
         }, ImportDialog))
+
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'lmw-export-dialog',
+          order: 615,
+          locale: NS,
+          inject: () => ({ store: exportStore, sessions: ctx.sessions?.list, translate: t }),
+        }, ExportDialog))
 
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',
