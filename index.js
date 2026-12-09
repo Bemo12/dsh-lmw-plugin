@@ -1279,14 +1279,25 @@ function attachmentsRoot() {
   return join(resolvedDshHome ?? resolveDshHome({}), 'attachments', 'v1', 'objects')
 }
 
-/** Every sha256 attachment id referenced by a stored log. */
+/** Every sha256 attachment id referenced by a stored log's attachment objects. */
 function collectAttachmentIds(buffer) {
   const ids = new Set()
-  try {
-    for (const event of decodeSessionEvents(buffer)) {
-      const text = JSON.stringify(event)
-      for (const match of text.matchAll(/sha256:[0-9a-f]{64}/g)) ids.add(match[0])
+  const visit = (value) => {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item)
+      return
     }
+    if (value === null || typeof value !== 'object') return
+    const attachment = value.attachment
+    if (attachment !== null && typeof attachment === 'object'
+      && typeof attachment.attachmentId === 'string'
+      && attachment.attachmentId.startsWith('sha256:')) {
+      ids.add(attachment.attachmentId)
+    }
+    for (const key of Object.keys(value)) visit(value[key])
+  }
+  try {
+    for (const event of decodeSessionEvents(buffer)) visit(event)
   } catch {
     // An undecodable log has no resolvable attachments.
   }
