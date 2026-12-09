@@ -38,6 +38,7 @@ const IMPORT_SCAN_PATH = '/lmw-plugin/import/scan'
 const IMPORT_APPLY_PATH = '/lmw-plugin/import/apply'
 const IMPORT_REPAIR_PATH = '/lmw-plugin/import/repair-source'
 const EXPORT_PATH = '/lmw-plugin/export'
+const EXPORT_CLEAN_PATH = '/lmw-plugin/export/clean'
 const WORKSPACE_STATUS_PATH = '/lmw-plugin/workspaces/status'
 const WORKSPACE_SORT_PATH = '/lmw-plugin/workspaces/sort'
 const TITLES_PATH = '/lmw-plugin/titles'
@@ -1279,9 +1280,9 @@ function attachmentsRoot() {
   return join(resolvedDshHome ?? resolveDshHome({}), 'attachments', 'v1', 'objects')
 }
 
-/** Every sha256 attachment id referenced by a stored log's attachment objects. */
+/** Every attachment reference in a stored log, keyed by id with its recorded byte size. */
 function collectAttachmentIds(buffer) {
-  const ids = new Set()
+  const refs = new Map()
   const visit = (value) => {
     if (Array.isArray(value)) {
       for (const item of value) visit(item)
@@ -1292,7 +1293,7 @@ function collectAttachmentIds(buffer) {
     if (attachment !== null && typeof attachment === 'object'
       && typeof attachment.attachmentId === 'string'
       && attachment.attachmentId.startsWith('sha256:')) {
-      ids.add(attachment.attachmentId)
+      refs.set(attachment.attachmentId, typeof attachment.bytes === 'number' ? attachment.bytes : undefined)
     }
     for (const key of Object.keys(value)) visit(value[key])
   }
@@ -1301,7 +1302,27 @@ function collectAttachmentIds(buffer) {
   } catch {
     // An undecodable log has no resolvable attachments.
   }
-  return ids
+  return refs
+}
+
+/** List every file under a directory (empty when it is missing). */
+async function listFiles(dir) {
+  const files = []
+  const walk = async (current) => {
+    let entries
+    try {
+      entries = await readdir(current, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = join(current, entry.name)
+      if (entry.isDirectory()) await walk(full)
+      else files.push(full)
+    }
+  }
+  await walk(dir)
+  return files
 }
 
 function attachmentPath(root, id) {
@@ -1367,6 +1388,11 @@ async function replaceMissingAttachments(file, compression = 'zstd') {
   }
 }
 
+/** Whether a path is one content-addressed object inside an attachments export. */
+function isAttachmentObjectPath(file) {
+  return isAbsolute(file) && /[\\/]attachments[\\/]v1[\\/]objects[\\/][0-9a-f]{2}[\\/][0-9a-f]{64}$/i.test(file)
+}
+
 /**
  * Resolve the export target for one session from the selected root. Only the
  * session's own directory or its own project directory receives the session
@@ -1409,18 +1435,22 @@ async function exportSessions(ctx, rawPath, requestedIds, includeAttachments = t
       const targetDir = resolveExportTarget(root, projectDir, sessionDir)
       await mkdir(targetDir, { recursive: true })
       await copyFile(source, join(targetDir, basename(source)))
-      const referenced = includeAttachments ? collectAttachmentIds(await readFile(source)) : new Set()
+      const referenced = includeAttachments ? collectAttachmentIds(await readFile(source)) : new Map()
       let copied = 0
       let missing = 0
-      for (const attachmentId of referenced) {
+      for (const [attachmentId, bytes] of referenced) {
         const from = attachmentPath(attachmentsRoot(), attachmentId)
         const to = join(targetDir, 'attachments', 'v1', 'objects', attachmentId.slice(7, 9), attachmentId.slice(7))
+        let present = false
         try {
-          await stat(to)
+          const info = await stat(to)
+          present = bytes === undefined || info.size === bytes
+        } catch {
+          // Missing or unreadable; copy from the local store below.
+        }
+        if (present) {
           copied += 1
           continue
-        } catch {
-          // The destination may already carry the object from an earlier export.
         }
         try {
           await mkdir(dirname(to), { recursive: true })
@@ -1428,6 +1458,15 @@ async function exportSessions(ctx, rawPath, requestedIds, includeAttachments = t
           copied += 1
         } catch {
           missing += 1
+        }
+      }
+      const stale = []
+      if (includeAttachments) {
+        const objectsDir = join(targetDir, 'attachments', 'v1', 'objects')
+        for (const file of await listFiles(objectsDir)) {
+          const name = basename(file)
+          if (!/^[0-9a-f]{64}$/.test(name)) continue
+          if (!referenced.has(`sha256:${name}`)) stale.push(file)
         }
       }
       exported += 1
@@ -1439,6 +1478,8 @@ async function exportSessions(ctx, rawPath, requestedIds, includeAttachments = t
         target: targetDir,
         attachments: copied,
         missing,
+        staleAttachments: stale.length,
+        stalePaths: stale,
       })
     } catch (error) {
       results.push({ sessionId: id, action: 'failed', message: errorMessage(error) })
@@ -1863,6 +1904,47 @@ export function apply(ctx, config) {
       }
     },
   }), `lmw-plugin: POST ${EXPORT_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: EXPORT_CLEAN_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res, 'POST')
+        return
+      }
+      if (!isJsonRequest(req)) {
+        sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: 'content-type must be application/json' } })
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: { code: 'bad-body', message: 'the request body was rejected' } })
+        return
+      }
+      try {
+        const paths = Array.isArray(body.value?.paths) ? [...new Set(body.value.paths)] : []
+        let removed = 0
+        let failed = 0
+        for (const file of paths) {
+          if (typeof file !== 'string' || !isAttachmentObjectPath(file)) {
+            failed += 1
+            continue
+          }
+          try {
+            await rm(file, { force: true })
+            removed += 1
+          } catch {
+            failed += 1
+          }
+        }
+        sendJson(res, 200, { ok: true, removed, failed })
+      } catch (error) {
+        internalFailure(res, error, 'stale attachment cleanup')
+      }
+    },
+  }), `lmw-plugin: POST ${EXPORT_CLEAN_PATH}`)
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',

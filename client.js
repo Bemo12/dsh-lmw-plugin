@@ -145,6 +145,9 @@ window.__ModuleLoader__.load({
         'export.includeAttachments': 'Also export referenced attachments (recommended)',
         'export.attachmentsSkipped': 'Attachments were not exported; another machine will replace them with placeholders.',
         'export.again': 'Continue exporting',
+        'export.stale.body': '{n} attachment object(s) in the target are no longer referenced by their session. Select the sessions whose stale objects should be deleted.',
+        'export.stale.clean': 'Delete stale attachments',
+        'export.stale.done': 'Removed {removed} stale object(s).',
         'skill.footer': 'Skill directory check',
         'skill.title': 'Skill directory check',
         'skill.hint': 'Checks the default Skill directory and can create it when missing.',
@@ -295,6 +298,9 @@ window.__ModuleLoader__.load({
         'export.includeAttachments': '同时导出引用的附件（推荐）',
         'export.attachmentsSkipped': '未导出附件；在其他机器导入时，缺失的图片会以占位文本替代。',
         'export.again': '继续导出',
+        'export.stale.body': '{n} 个附件对象在导出目标中已不被会话引用。请勾选要清理失效附件的会话。',
+        'export.stale.clean': '删除失效附件',
+        'export.stale.done': '已删除 {removed} 个失效附件对象。',
         'skill.footer': 'Skill 目录检查',
         'skill.title': 'Skill 目录检查',
         'skill.hint': '检查默认 Skill 目录，缺失时可创建。',
@@ -1233,7 +1239,7 @@ window.__ModuleLoader__.load({
     const EMPTY_SNAPSHOT = () => ({})
 
     function createExportStore() {
-      let snapshot = { open: false, path: '', selected: [], includeAttachments: true, busy: false, result: null, error: null }
+      let snapshot = { open: false, path: '', selected: [], includeAttachments: true, busy: false, result: null, error: null, cleaning: false, cleanResult: null }
       const listeners = new Set()
       const publish = (patch) => {
         snapshot = { ...snapshot, ...patch }
@@ -1275,7 +1281,19 @@ window.__ModuleLoader__.load({
           return null
         }
       }
-      const resetResult = () => publish({ result: null, error: null })
+      const resetResult = () => publish({ result: null, error: null, cleanResult: null })
+      const cleanStale = async (paths) => {
+        if (!Array.isArray(paths) || paths.length === 0 || snapshot.cleaning) return null
+        publish({ cleaning: true, cleanResult: null })
+        try {
+          const data = await requestJson('POST', 'export/clean', { paths })
+          publish({ cleaning: false, cleanResult: data })
+          return data
+        } catch (error) {
+          publish({ cleaning: false, cleanResult: { removed: 0, failed: paths.length, error: messageOf(error) } })
+          return null
+        }
+      }
       return {
         getSnapshot: () => snapshot,
         subscribe: (listener) => {
@@ -1291,6 +1309,7 @@ window.__ModuleLoader__.load({
         toggle,
         apply,
         resetResult,
+        cleanStale,
       }
     }
 
@@ -1301,6 +1320,10 @@ window.__ModuleLoader__.load({
       const list = useSyncExternalStore(sessions?.subscribe ?? EMPTY_SUBSCRIBE, sessions?.getSnapshot ?? EMPTY_SNAPSHOT)
       const dialogRef = useRef(null)
       const [browsing, setBrowsing] = useState(false)
+      const [staleSelected, setStaleSelected] = useState(() => new Set())
+      useEffect(() => {
+        setStaleSelected(new Set())
+      }, [snapshot.result])
       useEffect(() => {
         if (!snapshot.open) return undefined
         const timer = window.setTimeout(() => {
@@ -1332,6 +1355,16 @@ window.__ModuleLoader__.load({
       }).filter((item) => item.id.length > 0).sort((a, b) => (b.updatedAt - a.updatedAt) || a.title.localeCompare(b.title))
       const selected = new Set(snapshot.selected)
       const result = snapshot.result
+      const staleEntries = (result?.results ?? []).filter((entry) => (entry.staleAttachments ?? 0) > 0)
+      const stalePaths = staleEntries
+        .filter((entry) => staleSelected.has(entry.sessionId))
+        .flatMap((entry) => entry.stalePaths ?? [])
+      const toggleStale = (id) => setStaleSelected((current) => {
+        const next = new Set(current)
+        if (next.has(id)) next.delete(id)
+        else next.add(id)
+        return next
+      })
       return h('div', {
         className: 'lmw-backdrop',
         onMouseDown: (event) => { if (event.target === event.currentTarget) store.close() },
@@ -1407,6 +1440,28 @@ window.__ModuleLoader__.load({
                   : null,
                 result.counts?.attachmentsSkipped === true
                   ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.attachmentsSkipped'))
+                  : null,
+                staleEntries.length > 0
+                  ? h('div', { className: 'lmw-note-block' },
+                    h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.stale.body', {
+                      n: staleEntries.reduce((sum, entry) => sum + (entry.staleAttachments ?? 0), 0),
+                    })),
+                    staleEntries.map((entry) => h('label', { key: entry.sessionId, className: 'lmw-import-path' },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: staleSelected.has(entry.sessionId),
+                        onChange: () => toggleStale(entry.sessionId),
+                      }),
+                      h('span', { className: 'lmw-import-label' }, `${shortId(entry.sessionId)} · ${entry.target}`))),
+                    h('button', {
+                      type: 'button',
+                      className: 'lmw-button',
+                      disabled: snapshot.cleaning === true || stalePaths.length === 0,
+                      onClick: () => { void store.cleanStale(stalePaths) },
+                    }, tr('export.stale.clean')),
+                    snapshot.cleanResult !== null && snapshot.cleanResult !== undefined
+                      ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.stale.done', { removed: snapshot.cleanResult.removed ?? 0 }))
+                      : null)
                   : null,
                 h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.attachmentsNote')))
               : null),
