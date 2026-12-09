@@ -1403,7 +1403,7 @@ window.__ModuleLoader__.load({
                   attachments: result.counts?.attachments ?? 0,
                 })),
                 (result.counts?.missingAttachments ?? 0) > 0
-                  ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.missing', { n: result.counts.missingAttachments }))
+                  ? h('p', { className: 'lmw-note lmw-note-flush lmw-warn' }, tr('export.missing', { n: result.counts.missingAttachments }))
                   : null,
                 result.counts?.attachmentsSkipped === true
                   ? h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.attachmentsSkipped'))
@@ -2780,6 +2780,7 @@ window.__ModuleLoader__.load({
       '.lmw-groups{display:flex;flex-direction:column;gap:12px}',
       '.lmw-note-block{display:flex;flex-direction:column;gap:6px;margin-top:6px}',
       '.lmw-export-form{display:flex;flex-direction:column;gap:8px;min-height:0}',
+      '.lmw-warn{color:var(--dsw-alias-state-warning-primary,var(--dsw-alias-state-error-primary))}',
       '.lmw-session-label{display:flex;align-items:center;gap:8px;min-height:26px;padding:2px 6px;border-radius:6px;cursor:pointer}',
       '.lmw-session-label:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2))}',
       '.lmw-session-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',

@@ -1396,9 +1396,6 @@ async function exportSessions(ctx, rawPath, requestedIds, includeAttachments = t
       const targetDir = resolveExportTarget(root, projectDir, sessionDir)
       await mkdir(targetDir, { recursive: true })
       await copyFile(source, join(targetDir, basename(source)))
-      if (includeAttachments) {
-        await mkdir(join(targetDir, 'attachments', 'v1', 'objects'), { recursive: true })
-      }
       const referenced = includeAttachments ? collectAttachmentIds(await readFile(source)) : new Set()
       let copied = 0
       let missing = 0
