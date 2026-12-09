@@ -1559,11 +1559,11 @@ window.__ModuleLoader__.load({
         },
       }, h('span', { className: 'lmw-menu-glyph', 'aria-hidden': 'true' }, glyph), h('span', { className: 'lmw-menu-text' }, label))
       return h('div', { className: 'lmw-menu-group' },
-        row('sort', SORT_GLYPH, tr('sort.footer'), () => sortStore.open()),
         row('export', EXPORT_GLYPH, tr('export.footer'), () => exportStore.open()),
         row('import', IMPORT_GLYPH, tr('import.footer'), () => importStore.open()),
         row('assign', GLYPH, tr('footer.label'), () => store.open('assign')),
-        row('skill', SKILL_GLYPH, tr('skill.footer'), () => skillStore.open()))
+        row('skill', SKILL_GLYPH, tr('skill.footer'), () => skillStore.open()),
+        row('sort', SORT_GLYPH, tr('sort.footer'), () => sortStore.open()))
     }
 
     /* ------------------------------------------------------------------ */
