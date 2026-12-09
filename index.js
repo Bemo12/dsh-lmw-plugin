@@ -16,7 +16,8 @@
 
 import { copyFile, mkdir, open, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import {
   assignedSessionIds, collectUnassigned, normalizeRequestedIds, planAssignment, SCAN_DEFAULTS,
@@ -106,9 +107,25 @@ function expandHomePath(path) {
 function resolveDshHome(settings) {
   const configured = typeof settings.dshHome === 'string' ? settings.dshHome.trim() : ''
   if (configured.length > 0) return resolve(expandHomePath(configured))
+  // An installed profile path is the most reliable identity: the process may
+  // run under another user or inherit a stale DSH_HOME.
+  const fromModule = moduleDshHome()
+  if (fromModule !== undefined) return fromModule
   const fromEnv = process.env.DSH_HOME
   if (typeof fromEnv === 'string' && fromEnv.trim().length > 0) return resolve(expandHomePath(fromEnv))
   return join(homedir(), '.dsh')
+}
+
+/** Derive the DSH home from this installed module path when it sits in a profile. */
+function moduleDshHome() {
+  try {
+    const parts = fileURLToPath(import.meta.url).split(/[\\/]+/)
+    const profileIndex = parts.lastIndexOf('profiles')
+    if (profileIndex > 1) return parts.slice(0, profileIndex).join(sep)
+  } catch {
+    // A bundled or virtual URL falls back to the environment.
+  }
+  return undefined
 }
 
 /** @returns {Promise<boolean>} whether the path is an existing directory. */
@@ -1253,9 +1270,12 @@ async function repairSessionFile(file, synthetic, compression = 'zstd') {
   }
 }
 
+/** DSH home resolved at activation; attachment and skill paths share it. */
+let resolvedDshHome
+
 /** Local content-addressed attachment store root. */
 function attachmentsRoot() {
-  return join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'attachments', 'v1', 'objects')
+  return join(resolvedDshHome ?? resolveDshHome({}), 'attachments', 'v1', 'objects')
 }
 
 /** Every sha256 attachment id referenced by a stored log. */
@@ -1583,6 +1603,7 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
  */
 export function apply(ctx, config) {
   const settings = resolveSettings(config)
+  resolvedDshHome = resolveDshHome(settings)
   const connection = Reflect.get(ctx, 'connection')
   const rejected = (req, res) => {
     let rejection
