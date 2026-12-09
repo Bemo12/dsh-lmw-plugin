@@ -1416,6 +1416,13 @@ async function exportSessions(ctx, rawPath, requestedIds, includeAttachments = t
         const from = attachmentPath(attachmentsRoot(), attachmentId)
         const to = join(targetDir, 'attachments', 'v1', 'objects', attachmentId.slice(7, 9), attachmentId.slice(7))
         try {
+          await stat(to)
+          copied += 1
+          continue
+        } catch {
+          // The destination may already carry the object from an earlier export.
+        }
+        try {
           await mkdir(dirname(to), { recursive: true })
           await copyFile(from, to)
           copied += 1
