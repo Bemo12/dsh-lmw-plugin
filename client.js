@@ -144,6 +144,16 @@ window.__ModuleLoader__.load({
         'export.noSessions': 'No sessions to export.',
         'export.includeAttachments': 'Also export referenced attachments (recommended)',
         'export.attachmentsSkipped': 'Attachments were not exported; another machine will replace them with placeholders.',
+        'export.again': 'Continue exporting',
+        'skill.footer': 'Skill directory check',
+        'skill.title': 'Skill directory check',
+        'skill.hint': 'Checks the default Skill directory and can create it when missing.',
+        'skill.path': 'Directory',
+        'skill.missing': 'Missing',
+        'skill.refresh': 'Refresh',
+        'skill.checking': 'Checking…',
+        'skill.createDone': 'Skill directory created: {path}',
+        'skill.existsDone': 'Skill directory already present: {path}',
         'import.error.noPath': 'Enter a directory first',
         'import.error.scan': 'Scan failed: {message}',
         'import.error.apply': 'Import failed: {message}',
@@ -284,6 +294,16 @@ window.__ModuleLoader__.load({
         'export.noSessions': '没有可导出的会话。',
         'export.includeAttachments': '同时导出引用的附件（推荐）',
         'export.attachmentsSkipped': '未导出附件；在其他机器导入时，缺失的图片会以占位文本替代。',
+        'export.again': '继续导出',
+        'skill.footer': 'Skill 目录检查',
+        'skill.title': 'Skill 目录检查',
+        'skill.hint': '检查默认 Skill 目录，缺失时可创建。',
+        'skill.path': '目录',
+        'skill.missing': '缺失',
+        'skill.refresh': '刷新',
+        'skill.checking': '检查中…',
+        'skill.createDone': 'Skill 目录已创建：{path}',
+        'skill.existsDone': 'Skill 目录已存在：{path}',
         'import.error.noPath': '请填写目录',
         'import.error.scan': '识别失败：{message}',
         'import.error.apply': '添加失败：{message}',
@@ -424,10 +444,9 @@ window.__ModuleLoader__.load({
         const data = await refresh()
         if (data === null || autoOpened) return
         const unassigned = data.counts?.unassignedSessions ?? 0
-        const skillMissing = data.skillDir?.exists === false
-        if (data.config?.autoOpenOnStartup !== false && (unassigned > 0 || skillMissing)) {
+        if (data.config?.autoOpenOnStartup !== false && unassigned > 0) {
           autoOpened = true
-          publish({ dialogOpen: true, mode: 'full', result: null })
+          publish({ dialogOpen: true, mode: 'assign', result: null })
         }
       }
 
@@ -738,7 +757,7 @@ window.__ModuleLoader__.load({
       const data = snapshot.data
       const groups = data?.groups ?? []
       const result = snapshot.result
-      const showSkill = snapshot.mode === 'full'
+      const showSkill = false
       const skillDir = data?.skillDir
       const skillExists = skillDir?.exists === true
 
@@ -1256,6 +1275,7 @@ window.__ModuleLoader__.load({
           return null
         }
       }
+      const resetResult = () => publish({ result: null, error: null })
       return {
         getSnapshot: () => snapshot,
         subscribe: (listener) => {
@@ -1270,6 +1290,7 @@ window.__ModuleLoader__.load({
         setAttachments,
         toggle,
         apply,
+        resetResult,
       }
     }
 
@@ -1390,17 +1411,139 @@ window.__ModuleLoader__.load({
                 h('p', { className: 'lmw-note lmw-note-flush' }, tr('export.attachmentsNote')))
               : null),
           h('div', { className: 'lmw-footbar' },
-            h('button', { type: 'button', className: 'lmw-button', onClick: () => store.close() }, tr('action.cancel')),
-            h('button', {
-              type: 'button',
-              className: 'lmw-button lmw-primary',
-              disabled: snapshot.busy === true || snapshot.selected.length === 0,
-              onClick: () => { void store.apply() },
-            }, snapshot.busy === true ? tr('import.applying') : tr('export.run')))))
+            result === null
+              ? [
+                h('button', { type: 'button', className: 'lmw-button', onClick: () => store.close() }, tr('action.cancel')),
+                h('button', {
+                  type: 'button',
+                  className: 'lmw-button lmw-primary',
+                  disabled: snapshot.busy === true || snapshot.selected.length === 0,
+                  onClick: () => { void store.apply() },
+                }, snapshot.busy === true ? tr('import.applying') : tr('export.run')),
+              ]
+              : [
+                h('button', { type: 'button', className: 'lmw-button', onClick: () => store.resetResult() }, tr('export.again')),
+                h('button', { type: 'button', className: 'lmw-button lmw-primary', onClick: () => store.close() }, tr('dialog.close')),
+              ])))
+    }
+
+    const SKILL_GLYPH = h(
+      'svg',
+      { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true', focusable: 'false' },
+      h('path', { d: 'M2.5 5.2V4a1.2 1.2 0 0 1 1.2-1.2h2.1l1.1 1.1h4.4A1.2 1.2 0 0 1 12.5 4v1.2', stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linejoin': 'round' }),
+      h('path', { d: 'M2.5 5.2h10l-1 7.3a1.2 1.2 0 0 1-1.2 1H4.7a1.2 1.2 0 0 1-1.2-1l-1-7.3Z', stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linejoin': 'round' }),
+      h('path', { d: 'm6.2 9.6 1.2 1.2 2.4-2.6', stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
+    )
+
+    function createSkillStore() {
+      let snapshot = { open: false, busy: false, dir: null, error: null, result: null }
+      const listeners = new Set()
+      const publish = (patch) => {
+        snapshot = { ...snapshot, ...patch }
+        for (const listener of [...listeners]) {
+          try {
+            listener()
+          } catch (error) {
+            console.error('[lmw-plugin] skill listener failed:', error)
+          }
+        }
+      }
+      const refresh = async () => {
+        publish({ busy: true, error: null })
+        try {
+          const data = await requestJson('GET', 'state')
+          publish({ busy: false, dir: data?.skillDir ?? null })
+        } catch (error) {
+          publish({ busy: false, error: messageOf(error) })
+        }
+      }
+      const open = () => {
+        publish({ open: true, result: null, error: null })
+        void refresh()
+      }
+      const close = () => publish({ open: false })
+      const create = async () => {
+        if (snapshot.busy) return null
+        publish({ busy: true, error: null })
+        try {
+          const data = await requestJson('POST', 'skills', { action: 'create' })
+          publish({
+            busy: false,
+            result: data,
+            dir: typeof data?.path === 'string' ? { path: data.path, exists: true } : snapshot.dir,
+          })
+          return data
+        } catch (error) {
+          publish({ busy: false, error: messageOf(error) })
+          return null
+        }
+      }
+      return {
+        getSnapshot: () => snapshot,
+        subscribe: (listener) => {
+          listeners.add(listener)
+          return () => {
+            listeners.delete(listener)
+          }
+        },
+        open,
+        close,
+        refresh,
+        create,
+      }
+    }
+
+    function SkillDialog(props) {
+      const { store } = props
+      const tr = makeT(props.translate ?? props.t)
+      const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot)
+      const dialogRef = useRef(null)
+      useEffect(() => {
+        if (!snapshot.open) return undefined
+        const onKeyDown = (event) => {
+          if (event.key !== 'Escape') return
+          event.stopPropagation()
+          store.close()
+        }
+        document.addEventListener('keydown', onKeyDown, true)
+        return () => document.removeEventListener('keydown', onKeyDown, true)
+      }, [snapshot.open, store])
+      if (!snapshot.open) return null
+      const exists = snapshot.dir?.exists === true
+      const path = snapshot.dir?.path ?? '—'
+      const result = snapshot.result
+      return h('div', {
+        className: 'lmw-backdrop',
+        onMouseDown: (event) => { if (event.target === event.currentTarget) store.close() },
+      },
+        h('section', { ref: dialogRef, className: 'lmw-dialog lmw-dialog-sm', role: 'dialog', 'aria-modal': 'true', 'aria-label': tr('skill.title') },
+          h('header', { className: 'lmw-header' },
+            h('div', { className: 'lmw-header-text' },
+              h('div', { className: 'lmw-title' }, tr('skill.title')),
+              h('div', { className: 'lmw-subtitle' }, tr('skill.hint'))),
+            h('button', { type: 'button', className: 'lmw-close', 'aria-label': tr('dialog.close'), onClick: () => store.close() },
+              h('svg', { width: 14, height: 14, viewBox: '0 0 14 14', 'aria-hidden': 'true' },
+                h('path', { d: 'M3 3l8 8M11 3l-8 8', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linecap': 'round' })))),
+          h('div', { className: 'lmw-body' },
+            snapshot.error !== null && snapshot.error !== undefined ? h('p', { className: 'lmw-error' }, snapshot.error) : null,
+            h('div', { className: 'lmw-import-path' },
+              h('span', { className: 'lmw-import-label' }, tr('skill.path')),
+              h('span', { className: 'lmw-entry-id', title: path }, path)),
+            h('p', { className: 'lmw-note lmw-note-flush' }, exists ? tr('skill.exists') : tr('skill.missing')),
+            result !== null
+              ? h('p', { className: 'lmw-note lmw-note-flush' },
+                tr(result.created === true ? 'skill.createDone' : 'skill.existsDone', { path: result.path ?? path }))
+              : null),
+          h('div', { className: 'lmw-footbar' },
+            h('button', { type: 'button', className: 'lmw-button', disabled: snapshot.busy === true, onClick: () => { void store.refresh() } },
+              snapshot.busy === true ? tr('skill.checking') : tr('skill.refresh')),
+            h('button', { type: 'button', className: 'lmw-button lmw-primary', disabled: snapshot.busy === true || exists, onClick: () => { void store.create() } },
+              tr('skill.create')),
+            h('button', { type: 'button', className: 'lmw-button', onClick: () => store.close() }, tr('dialog.close')))))
     }
 
     function LmwMenuActions(props) {
-      const { onDismiss, store, importStore, sortStore, exportStore } = props
+      const { onDismiss, store, importStore, sortStore, exportStore, skillStore } = props
       const tr = makeT(props.translate ?? props.t)
       const row = (key, glyph, label, run) => h('button', {
         type: 'button',
@@ -1416,10 +1559,11 @@ window.__ModuleLoader__.load({
         },
       }, h('span', { className: 'lmw-menu-glyph', 'aria-hidden': 'true' }, glyph), h('span', { className: 'lmw-menu-text' }, label))
       return h('div', { className: 'lmw-menu-group' },
-        row('assign', GLYPH, tr('footer.label'), () => store.open('assign')),
-        row('import', IMPORT_GLYPH, tr('import.footer'), () => importStore.open()),
+        row('sort', SORT_GLYPH, tr('sort.footer'), () => sortStore.open()),
         row('export', EXPORT_GLYPH, tr('export.footer'), () => exportStore.open()),
-        row('sort', SORT_GLYPH, tr('sort.footer'), () => sortStore.open()))
+        row('import', IMPORT_GLYPH, tr('import.footer'), () => importStore.open()),
+        row('assign', GLYPH, tr('footer.label'), () => store.open('assign')),
+        row('skill', SKILL_GLYPH, tr('skill.footer'), () => skillStore.open()))
     }
 
     /* ------------------------------------------------------------------ */
@@ -2816,13 +2960,14 @@ window.__ModuleLoader__.load({
         }, FooterActionsPanel))
 
         const exportStore = createExportStore()
+        const skillStore = createSkillStore()
 
         ctx.slots.inject('sidebar.panellist.actions', () => ctx.slots.register({
           name: 'sidebar.panellist.actions',
           id: 'lmw-actions',
           order: 100,
           locale: NS,
-          inject: () => ({ store, importStore, sortStore, exportStore, translate: t }),
+          inject: () => ({ store, importStore, sortStore, exportStore, skillStore, translate: t }),
         }, LmwMenuActions))
 
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
@@ -2861,6 +3006,14 @@ window.__ModuleLoader__.load({
               : undefined,
           }),
         }, ExportDialog))
+
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'lmw-skill-dialog',
+          order: 616,
+          locale: NS,
+          inject: () => ({ store: skillStore, translate: t }),
+        }, SkillDialog))
 
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',
