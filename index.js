@@ -1187,7 +1187,8 @@ function decodeSessionEvents(buffer) {
       events.push(JSON.parse(line))
     }
   }
-  const ranges = scanZstdFrameRanges(buffer)
+  const scan = scanZstdFrameRanges(buffer)
+  const ranges = Array.isArray(scan) ? scan : scan.frames
   if (ranges.length === 0) {
     push(buffer.toString('utf8'))
     return events
