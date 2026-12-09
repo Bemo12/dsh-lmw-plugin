@@ -1357,14 +1357,15 @@ async function replaceMissingAttachments(file, compression = 'zstd') {
 }
 
 /**
- * Resolve the export target for one session from the selected root. A root that
- * is already a Session directory receives the log directly; a project directory
- * receives a session child; a sessions root receives project/session children.
+ * Resolve the export target for one session from the selected root. Only the
+ * session's own directory or its own project directory receives the session
+ * directly; any other directory (a foreign project, a sessions root) is used
+ * as a parent, so the session's own project directory is always preserved.
  */
 function resolveExportTarget(rawPath, projectDir, sessionDir) {
   const base = basename(rawPath)
-  if (base.startsWith('session-')) return rawPath
-  if (base.startsWith('--') && base.endsWith('--')) return join(rawPath, sessionDir)
+  if (base === sessionDir) return rawPath
+  if (base === projectDir) return join(rawPath, sessionDir)
   return join(rawPath, projectDir, sessionDir)
 }
 
