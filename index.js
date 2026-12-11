@@ -1529,7 +1529,7 @@ async function systemHeadTemplate(ctx) {
  * registry, then warm their titles.
  * @returns {{ status: number, payload: Record<string, unknown> }} HTTP status and body.
  */
-async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
+async function applyImportSelection(ctx, settings, rawPath, requestedIds, force = false, openTabs = []) {
   const ids = normalizeRequestedIds(requestedIds, settings.importMaxFiles)
   if (ids.length === 0) {
     return { status: 400, payload: { ok: false, error: { code: 'no-sessions', message: '未选择要添加的会话' } } }
@@ -1545,6 +1545,7 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
 
   const results = []
   const repairedSources = []
+  const confirmations = []
   const synthetic = await systemHeadTemplate(ctx)
   let added = 0
   let replaced = 0
@@ -1601,9 +1602,25 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
     }
     if (entry.status === 'replace') {
       const live = typeof ctx.sessions?.get === 'function' ? ctx.sessions.get(id) : undefined
-      if (live !== undefined || typeof entry.existingPath !== 'string') {
-        results.push({ sessionId: id, action: 'skipped', message: live !== undefined ? '该会话正在使用中' : '找不到现有会话文件' })
+      const running = typeof ctx.agents?.get === 'function' && ctx.agents.get(id)?.status === 'running'
+      if (typeof entry.existingPath !== 'string') {
+        results.push({ sessionId: id, action: 'skipped', message: '找不到现有会话文件' })
         skipped += 1
+        continue
+      }
+      if (running) {
+        results.push({ sessionId: id, action: 'skipped', message: '该会话正在执行任务' })
+        skipped += 1
+        continue
+      }
+      if (Array.isArray(openTabs) && openTabs.includes(id)) {
+        results.push({ sessionId: id, action: 'skipped', message: '该会话的标签页仍打开，请先关闭' })
+        skipped += 1
+        continue
+      }
+      if (live !== undefined && force !== true) {
+        confirmations.push(id)
+        results.push({ sessionId: id, action: 'confirm', message: '会话已打开但未运行，替换将覆盖其日志' })
         continue
       }
       const backup = `${entry.existingPath}.lmw-bak`
@@ -1648,7 +1665,8 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds) {
       source: scan.payload.source,
       results,
       repairedSources,
-      counts: { added, replaced, failed, skipped, attachments: attachmentsCopied, missingAttachments: attachmentsMissing },
+      confirmations,
+      counts: { added, replaced, failed, skipped, confirm: confirmations.length, attachments: attachmentsCopied, missingAttachments: attachmentsMissing },
       generatedAt: new Date().toISOString(),
     },
   }
@@ -1819,7 +1837,7 @@ export function apply(ctx, config) {
         return
       }
       try {
-        const result = await applyImportSelection(ctx, settings, body.value?.path, body.value?.sessionIds)
+        const result = await applyImportSelection(ctx, settings, body.value?.path, body.value?.sessionIds, body.value?.force === true, body.value?.openTabs)
         sendJson(res, result.status, result.payload)
       } catch (error) {
         internalFailure(res, error, 'import apply')

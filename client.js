@@ -126,11 +126,15 @@ window.__ModuleLoader__.load({
         'import.result.skipped': 'skipped',
         'import.result.rescan': 'Scan again',
         'import.result.close': 'Close',
+        'import.result.confirm': 'Needs confirmation',
         'import.repair.body': 'Import added the missing system head to {count} source log(s). Repair the original files in the source directory too?',
         'import.repair.source': 'Repair source files',
         'import.repair.skip': 'Keep source unchanged',
         'import.repair.done': 'Source repair: {repaired} repaired, {failed} failed',
         'import.attachments': 'Attachments: {attachments} copied, {missing} missing.',
+        'import.open.body': '{n} session(s) are open but idle. Replacing them overwrites their logs. Continue?',
+        'import.open.continue': 'Replace anyway',
+        'import.open.cancel': 'Cancel',
         'export.footer': 'Export sessions',
         'export.title': 'Export sessions',
         'export.hint': 'Pick sessions and a directory; each session exports its log plus its attachments folder.',
@@ -279,11 +283,15 @@ window.__ModuleLoader__.load({
         'import.result.skipped': '跳过',
         'import.result.rescan': '重新识别',
         'import.result.close': '关闭',
+        'import.result.confirm': '需要确认',
         'import.repair.body': '{count} 个源日志在导入时补齐了系统头。是否同时修正源目录中的原文件？',
         'import.repair.source': '修正源文件',
         'import.repair.skip': '保持源文件不变',
         'import.repair.done': '源文件修复：成功 {repaired} 个，失败 {failed} 个',
         'import.attachments': '附件：复制 {attachments} 个，缺失 {missing} 个。',
+        'import.open.body': '{n} 个会话已打开但未在运行，替换会覆盖其日志。是否继续？',
+        'import.open.continue': '继续替换',
+        'import.open.cancel': '取消',
         'export.footer': '导出会话',
         'export.title': '导出会话',
         'export.hint': '选择会话与导出目录；每个会话会连同附件仓库一起导出。',
@@ -622,12 +630,17 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const apply = async (sessionIds) => {
+      const apply = async (sessionIds, force = false) => {
         if (snapshot.applying) return null
         if (sessionIds.length === 0) return null
         publish({ applying: true, result: null, applyError: null, repairPrompt: null, repairResult: null })
         try {
-          const data = await requestJson('POST', 'import/apply', { path: snapshot.path.trim(), sessionIds })
+          const data = await requestJson('POST', 'import/apply', {
+            path: snapshot.path.trim(),
+            sessionIds,
+            force: force === true,
+            openTabs: typeof options.openTabIds === 'function' ? options.openTabIds() : [],
+          })
           const repairedSources = Array.isArray(data?.repairedSources) ? data.repairedSources : []
           publish({
             applying: false,
@@ -1899,6 +1912,17 @@ window.__ModuleLoader__.load({
             attachments: counts.attachments ?? 0,
             missing: counts.missingAttachments ?? 0,
           })),
+          Array.isArray(result?.confirmations) && result.confirmations.length > 0
+            ? h('div', { className: 'lmw-note-block' },
+              h('p', { className: 'lmw-note lmw-note-flush lmw-warn' }, tr('import.open.body', { n: result.confirmations.length })),
+              h('div', { className: 'lmw-result-actions' },
+                h('button', {
+                  type: 'button',
+                  className: 'lmw-button lmw-primary',
+                  onClick: () => { void store.apply(result.confirmations, true) },
+                }, tr('import.open.continue')),
+                h('button', { type: 'button', className: 'lmw-button', onClick: () => store.close() }, tr('import.open.cancel'))))
+            : null,
           list.length > 0
             ? h('ul', { className: 'lmw-list' }, list.map((entry, index) => h(
               'li',
@@ -1909,8 +1933,7 @@ window.__ModuleLoader__.load({
             )))
             : null,
           snapshot.repairPrompt !== null && snapshot.repairPrompt !== undefined
-            ? h('div', { className: 'lmw-note-block' },
-              h('p', { className: 'lmw-note lmw-note-flush' }, tr('import.repair.body', { count: snapshot.repairPrompt.length })),
+            ? h('div', { className: 'lmw-note-block' },              h('p', { className: 'lmw-note lmw-note-flush' }, tr('import.repair.body', { count: snapshot.repairPrompt.length })),
               h('div', { className: 'lmw-result-actions' },
                 h('button', {
                   type: 'button',
@@ -2957,11 +2980,13 @@ window.__ModuleLoader__.load({
           : undefined
         const store = createStore({ refreshSessions: refreshSessionList })
         ctx.effect(() => () => store.dispose(), 'lmw: title refresh timers')
+        let openTabIds = () => []
         const importStore = createImportStore({
           refreshAssignment: () => {
             void store.refresh()
           },
           refreshSessions: refreshSessionList,
+          openTabIds: () => openTabIds(),
         })
         const sortStore = createSortStore()
         // Re-apply the remembered arrangement at startup and after a page reload;
@@ -3001,6 +3026,7 @@ window.__ModuleLoader__.load({
           openSession: (id) => { ctx.uiWorkspace?.openSession?.(id) },
           startSession: () => { ctx.uiWorkspace?.startSession?.() },
         })
+        openTabIds = () => tabsStore.getSnapshot().tabs.map((tab) => tab.id)
         ctx.effect(() => startTabsSync(tabsStore, ctx.sessions), 'lmw: session tabs sync')
         ctx.effect(() => {
           const timer = window.setTimeout(() => { void tabsStore.restore() }, 700)
