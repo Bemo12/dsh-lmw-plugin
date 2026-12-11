@@ -3137,9 +3137,16 @@ window.__ModuleLoader__.load({
           inject: () => ({ store: usageStore, translate: t }),
         }, BalancePill))
 
-        store.boot().catch((error) => {
-          console.error('[lmw-plugin] startup scan failed:', error)
-        })
+        // Defer the first unassigned-session scan so startup dialogs (the
+        // directory picker) stay responsive while the Host warms up.
+        ctx.effect(() => {
+          const timer = window.setTimeout(() => {
+            store.boot().catch((error) => {
+              console.error('[lmw-plugin] startup scan failed:', error)
+            })
+          }, 2500)
+          return () => window.clearTimeout(timer)
+        }, 'lmw: startup scan')
       },
     }
   },

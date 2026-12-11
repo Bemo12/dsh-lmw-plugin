@@ -882,7 +882,8 @@ async function scanImportSource(ctx, settings, rawPath) {
       // A retained but idle Session may be replaced after the client confirms;
       // only a running Session stays blocked here. The apply route still
       // refuses open tabs and asks for confirmation on idle live Sessions.
-      const running = typeof ctx.agents?.get === 'function' && ctx.agents.get(id)?.status === 'running'
+      const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
+      const running = agents !== undefined && typeof agents.get === 'function' && agents.get(id)?.status === 'running'
       if (running) {
         entry.status = 'live'
         entry.reason = '该会话正在执行任务，不能替换'
@@ -1608,7 +1609,8 @@ async function applyImportSelection(ctx, settings, rawPath, requestedIds, force 
     }
     if (entry.status === 'replace') {
       const live = typeof ctx.sessions?.get === 'function' ? ctx.sessions.get(id) : undefined
-      const running = typeof ctx.agents?.get === 'function' && ctx.agents.get(id)?.status === 'running'
+      const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
+      const running = agents !== undefined && typeof agents.get === 'function' && agents.get(id)?.status === 'running'
       if (typeof entry.existingPath !== 'string') {
         results.push({ sessionId: id, action: 'skipped', message: '找不到现有会话文件' })
         skipped += 1
